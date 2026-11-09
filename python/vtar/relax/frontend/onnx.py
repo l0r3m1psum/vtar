@@ -13,6 +13,7 @@ import warnings
 import math
 
 from ... import topi as mytopi
+from ..transform import requantize, const_astype
 
 # TODO: implement custom relax function for quantization and dequantization with
 # non 'int8' zero_point.
@@ -355,8 +356,34 @@ class QLinearLeakyRelu(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 
 		alpha = attr["alpha"]
 
-		relax.op.nn.leakyrelu
-		breakpoint()
+		# Like onnxruntime (that uses a look up table built in float) the
+		# function is computed in floating point. Since VTA has no multiplier in
+		# the ALU (VTA_ALU_OPCODE_MUL is disabled in the HLS code) this is done
+		# on the CPU. Since s_x/s_y > 0, a*m*v = max(m*v, a*m*v) for 0 <= a <= 1.
+		if not 0 <= alpha <= 1:
+			raise ValueError("Only 0 <= alpha <= 1 is supported")
+		m = (x_s.data.numpy().astype("float64") / y_s.data.numpy().astype("float64"))
+		v = x.astype("int32")
+		if (x_z.data.numpy() != 0).any():
+			v = v - const_astype(x_z, "int32")
+		v = v.astype("float32")
+		res = relax.op.maximum(
+			v * relax.const(m, "float32"),
+			v * relax.const(m * alpha, "float32"),
+		)
+		return requantize(relax.const(1.0), res, convert_zero_point_for_relax(y_z))
+
+class Resize(relax.frontend.onnx.onnx_frontend.Resize):
+	@classmethod
+	def _impl_v18(cls, bb, inputs, attr, params):
+		# The ROI is only used by coordinate_transformation_mode
+		# tf_crop_and_resize and the TVM converter fails when it is a constant
+		# (YOLOv3 from the ONNX model zoo has an empty constant ROI).
+		mode = attr.get("coordinate_transformation_mode", b"half_pixel")
+		if mode != b"tf_crop_and_resize" and len(inputs) > 1:
+			inputs = relax.frontend.onnx.onnx_frontend.onnx_input(inputs)
+			inputs[1] = None
+		return super()._impl_v18(bb, inputs, attr, params)
 
 # com.microsoft.QLinearReduceMean
 # com.microsoft.QLinearSigmoid
@@ -375,6 +402,7 @@ convert_map = {
 	"QLinearConcat": QLinearConcat,
 	"QLinearLeakyRelu": QLinearLeakyRelu,
 	"QLinearMul": QLinearMul,
+	"Resize": Resize,
 }
 
 def from_onnx(

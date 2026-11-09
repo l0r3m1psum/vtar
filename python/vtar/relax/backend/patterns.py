@@ -106,6 +106,18 @@ def _get_patterns():
         )(ioa_qconv2d, relax.dpl.is_const())
         | ioa_qconv2d
     )
+    # Shifts bigger than what an ALU instruction supports are split in two
+    # (see vtar.relax.transform.MAX_ALU_SHIFT).
+    ioa_qconv2d = (
+        (
+            relax.dpl.is_op("relax.right_shift")
+            | relax.dpl.is_op("relax.bidi_shift")
+        )(ioa_qconv2d, relax.dpl.is_const())
+        | ioa_qconv2d
+    )
+    # Output zero point (e.g. activations quantized with uint8 and converted
+    # to int8 have non zero zero points)
+    ioa_qconv2d = relax.dpl.is_op("relax.add")(ioa_qconv2d, relax.dpl.is_const()) | ioa_qconv2d
     # clamp_cast pattern
     ioa_qconv2d = relax.dpl.is_op("relax.minimum")(ioa_qconv2d, relax.dpl.is_const()) | ioa_qconv2d
     ioa_qconv2d = relax.dpl.is_op("relax.maximum")(relax.dpl.is_const(), ioa_qconv2d) | ioa_qconv2d # not commutative for some reason...

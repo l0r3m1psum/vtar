@@ -8,266 +8,175 @@ import numpy
 from typing import List, Tuple, Dict, Set
 from collections import defaultdict
 
-# TVM supports data layouts for convolutions with "factors" i.e.
-# NCHW([1-9][0-9]*n)?([1-9][0-9]*w)?([1-9][0-9]*h)?([1-9][0-9]*w)?
-# where the result resulting shape is {N/n}{C/c}{H/h}{W/w}nchw
-
-# Translating from vta/python/vta/top/graphpack.py
-
 def _get_shape(data: relax.Var) -> Tuple[int]:
 	res = topi.utils.get_const_tuple(relax.get_shape_of(data))
 	return res
 
-# We can't just use relax.op.* but we have to wrap them in a bb.emit because
-# this bunds the expression to a variable ans populates the struct_info
-# correctly. This is necessary to be able to do relax.get_shape_of because
-# "GetShapeOf can only be applied to normalized expr".
+# Operators that are applied element by element (with broadcasting) and hence
+# can be computed directly on the packed NCHWnc layout.
+_PACKED_ELEMWISE_OPS = {
+	"relax.add", "relax.subtract", "relax.multiply", "relax.divide",
+	"relax.right_shift", "relax.left_shift", "relax.bidi_shift",
+	"relax.maximum", "relax.minimum", "relax.where",
+	"relax.greater", "relax.greater_equal", "relax.less", "relax.less_equal",
+	"relax.equal", "relax.not_equal",
+	"relax.astype", "relax.round", "relax.floor", "relax.ceil", "relax.clip",
+	"relax.negative", "relax.abs", "relax.nn.relu", "relax.sigmoid",
+}
 
-def pad_channel(bb: relax.BlockBuilder, data: relax.Var, c: int) -> relax.Expr:
-	dshape = _get_shape(data)
-	N, C, H, W = dshape
-	pad_width = C % c;
-	pad_widths = ((0, 0), (0, pad_width), (0, 0), (0, 0))
-	if pad_width != 0:
-		raise Exception("Bugged in TVM 0.18")
-		res = bb.emit(relax.op.nn.pad(data, pad_widths))
-	else:
-		res = data
-	return res
+def _is_vta_conv2d(call: relax.Call) -> bool:
+	"""The convolutions that VTA can run."""
+	return (
+		isinstance(call, relax.Call) and getattr(call.op, "name", "") == "relax.nn.conv2d"
+		and call.attrs["out_dtype"] == "int32"
+		and call.args[0].struct_info.dtype == "int8" and isinstance(call.args[1], relax.Constant)
+		and int(call.attrs["groups"]) == 1 and str(call.attrs["data_layout"]) == "NCHW"
+	)
 
-# https://tvm.apache.org/docs/reference/api/python/topi.html#tvm.topi.nn.unpack_NCHWc_to_nchw
+def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
+	"""Pads the output channels of the VTA convolutions to a multiple of
+	cfactor (with zero weights), carries the padding through the element-wise
+	operators that follow (padding their per-channel constants) and slices it
+	away before any other operator. ConvertLayout can then pack them."""
+	bb = relax.BlockBuilder()
+	remap = {}
+	orig_channels = {} # padded var -> channels before padding
 
-def unpack_NCHWnc_to_nchw(bb: relax.BlockBuilder, data: relax.Var) -> relax.Expr:
-	dshape = _get_shape(data)
-	Nn, Cc, H, W, n, c = dshape
+	def sub(expr):
+		if isinstance(expr, relax.Var):
+			return remap.get(expr, expr)
+		if isinstance(expr, relax.Tuple):
+			return relax.Tuple([sub(f) for f in expr.fields])
+		return expr
 
-	res = bb.emit(relax.op.permute_dims(data, (0, 4, 1, 5, 2, 3)))
-	res = bb.emit(relax.op.reshape(res, (Nn*n, Cc*c, H, W)))
+	def unpad(expr):
+		if isinstance(expr, relax.Tuple):
+			return relax.Tuple([unpad(f) for f in expr.fields])
+		if isinstance(expr, relax.Var) and expr in orig_channels:
+			return bb.emit(relax.op.strided_slice(expr, axes=[1], begin=[0], end=[orig_channels[expr]]))
+		return expr
 
-	return res
+	def pad_const(c: relax.Constant, channels: int) -> relax.Constant:
+		v = c.data.numpy()
+		if v.ndim == 4 and v.shape[1] == channels:
+			widths = [(0, 0)] * 4
+			widths[1] = (0, (-channels) % cfactor)
+			return relax.const(numpy.pad(v, widths))
+		return c
 
-def pack_nchw_to_NCHWc(bb: relax.BlockBuilder, data: relax.Var, c: int) -> relax.Expr:
-	dshape = _get_shape(data)
-	N, C, H, W = dshape # O I H W for kernels
-	if C % c != 0: raise ValueError("Bad channel factor")
-
-	res = bb.emit(relax.op.reshape(data, (N, C//c, c, H, W)))
-	res = bb.emit(relax.op.permute_dims(res, (0, 1, 3, 4, 2))) # N C//c H W c
-
-	return res
-
-def pack_nchw_to_NCHWnc(bb: relax.BlockBuilder, data: relax.Var, n: int, c: int) -> relax.Expr:
-	dshape = _get_shape(data)
-	N, C, H, W = dshape # O I H W for kernels
-
-	if N % n != 0: raise ValueError("Bad batch factor")
-	if C % c != 0: raise ValueError("Bad channel factor")
-
-	res = bb.emit(relax.op.reshape(data, (N//n, n, C//c, c, H, W)))
-	res = bb.emit(relax.op.permute_dims(res, (0, 2, 4, 5, 1, 3))) # N/n C/c H W n c
-
-	return res
-
-def is_broadcastable(shp1, shp2):
-	if len(shp1) == 0 or len(shp2) == 0:
-		return True
-	if len(shp1) != len(shp2):
-		return False
-	for a, b in zip(shp1[::-1], shp2[::-1]):
-		if a == 1 or b == 1 or a == b:
-			pass
-		else:
-			return False
-	return True
-
-# TODO: per evitare di specificare bitpack_start e bitpack_end serve un'algoritmo
-# che frovi i sottografi di operazioni supportate (per fare il "packing") in automatico
-
-@relax.expr_functor.mutator
-class GraphPacker(relax.expr_functor.PyExprMutator):
-	def __init__(self, mod: tvm.IRModule, bitpack_start: str = "relax.nn.max_pool2d", bitpack_end: str = "relax.nn.avg_pool2d") -> None:
-		super().__init__(mod)
-		self.bitpack_start = bitpack_start
-		self.bitpack_end = bitpack_end
-		self.start_pack = False
-
-		self.bfactor = 1 # env.BATCH
-		self.cfactor = 16 # env.BLOCK_OUT
-		# self.weight_bits = 8 # env.WGT_WIDTH
-
-		self.conv_data_layout = "NCHW%dn%dc" % (self.bfactor, self.cfactor)
-		self.conv_kernel_layout = "OIHW%do%di" % (self.cfactor, self.cfactor)
-
-	def visit_call_(self, call: relax.Call) -> relax.Expr:
-		packed_args = [self.visit_expr(arg) for arg in call.args]
-
-		# TODO: check that both start and end are present in the graph otherwise
-		# the transformation can't work.
-
-		res = None
-		if call.op.name == self.bitpack_start:
-			self.start_pack = True
-			res = self.builder_.emit(call)
-			res = pack_nchw_to_NCHWnc(self.builder_, res, self.bfactor, self.cfactor)
-		elif call.op.name == self.bitpack_end:
-			self.start_pack = False
-			# This is too strict to allow function like reshape that has two
-			# arguments one tensor and one shape.
-			if len(packed_args) != 1:
-				raise ValueError("The last node should have only one input.")
-			res = unpack_NCHWnc_to_nchw(self.builder_, packed_args[0])
-			res = self.builder_.emit(relax.Call(call.op, (res,), call.attrs))
-		elif self.start_pack:
-			# TODO: add way more checks like input dtypes...
-			if (call.op.name == "relax.nn.conv2d"
-					and call.attrs['out_dtype'] == "int32"):
-				data, weight = packed_args
-				# NOTE: I don't know why this if before was not necessary and now it is...
-				if len(data.struct_info.shape) != 6:
-					data = pack_nchw_to_NCHWnc(self.builder_, data, self.bfactor, self.cfactor)
-				weight = pad_channel(self.builder_, weight, self.cfactor)
-				weight = pack_nchw_to_NCHWnc(self.builder_, weight, self.cfactor, self.cfactor)
-				# TODO: topi.nn.bitpack
-				res = self.builder_.emit(relax.op.nn.conv2d(
-					data,
-					weight,
-					call.attrs['strides'],
-					call.attrs['padding'],
-					call.attrs['dilation'],
-					call.attrs['groups'],
-					self.conv_data_layout,
-					self.conv_kernel_layout,
-					# bb.emit infers the out_layout
-					out_dtype=call.attrs['out_dtype']
-				))
-			elif call.op.name == "relax.nn.avg_pool2d":
-				data, = packed_args
-				res = self.builder_.emit(relax.op.nn.avg_pool2d(
-					data,
-					call.attrs["pool_size"],
-					call.attrs['strides'],
-					call.attrs['padding'],
-					call.attrs['dilation'],
-					call.attrs['ceil_mode'],
-					call.attrs['count_include_pad'],
-					self.conv_data_layout,
-				))
-			elif (
-				call.op.name == 'relax.add'
-				or call.op.name == 'relax.multiply'
-				or call.op.name == "relax.right_shift"
-				or call.op.name == "relax.left_shift"
-				or call.op.name == "relax.greater_equal"
-				or call.op.name == "relax.less_equal"
-				or call.op.name == "relax.greater"
-				or call.op.name == "relax.less"
-				or call.op.name == "relax.bidi_shift"
+	def rewrite(value: relax.Expr):
+		if not isinstance(value, relax.Call):
+			return sub(value), None
+		args = [sub(a) for a in value.args]
+		if _is_vta_conv2d(value):
+			w = value.args[1].data.numpy()
+			out_channels, in_channels = w.shape[:2]
+			if out_channels % cfactor and in_channels % cfactor == 0 and args[0] not in orig_channels:
+				w = numpy.pad(w, [(0, (-out_channels) % cfactor), (0, 0), (0, 0), (0, 0)])
+				args[1] = relax.const(w)
+				return relax.Call(value.op, args, value.attrs, value.sinfo_args), out_channels
+		padded = {orig_channels[a] for a in args if isinstance(a, relax.Var) and a in orig_channels}
+		if getattr(value.op, "name", "") in _PACKED_ELEMWISE_OPS and len(padded) == 1:
+			channels = padded.pop()
+			full = channels + (-channels) % cfactor
+			new_args = [pad_const(a, channels) if isinstance(a, relax.Constant) else a for a in args]
+			# Every operand must now broadcast with the padded channels.
+			if all(
+				(isinstance(a, relax.Var) and a in orig_channels)
+				or len(_get_shape(a)) < 2 or _get_shape(a)[1] in (1, full)
+				for a in new_args
 			):
-				# This code should work for all elementwise binary functions.
-				arg0_shape = _get_shape(packed_args[0])
-				arg1_shape = _get_shape(packed_args[1])
-				if arg0_shape == arg1_shape:
-					pass
-				elif is_broadcastable(arg0_shape, arg1_shape):
-					pass
-				elif not arg0_shape or not arg1_shape: # one of the two is a scalar
-					pass
-				else:
-					# TODO: make this commutative.
-					# TODO: generalize this for any 4 dimensional broadcasting
-					data, bias = packed_args
-					data_shape = _get_shape(data)
-					bias_shape = _get_shape(bias)
-					# NOTE: I don't know why this if before was not necessary and now it is...
-					if len(bias_shape) != 6:
-						if (len(bias_shape) != 4 or
-							(bias_shape[0] != 1 or bias_shape[2] != 1 or bias_shape[3] != 1)):
-							raise ValueError("Broadcasted %s is only supported channel dimension" % call.op.name)
-						bias = pad_channel(self.builder_, bias, self.cfactor)
-						bias = pack_nchw_to_NCHWnc(self.builder_, bias, 1, self.cfactor)
-					# NOTE: I don't know why this if before was not necessary and now it is...
-					if len(data_shape) != 6:
-						data = pack_nchw_to_NCHWnc(self.builder_, data, 1, self.cfactor)
-					res = self.builder_.emit(relax.Call(call.op, (data, bias)))
-			elif call.op.name == "relax.where":
-				arg0_shape = _get_shape(packed_args[0])
-				arg1_shape = _get_shape(packed_args[1])
-				arg2_shape = _get_shape(packed_args[2])
-				if arg0_shape == arg1_shape == arg2_shape:
-					pass
-				elif is_broadcastable(arg0_shape, arg1_shape) and is_broadcastable(arg1_shape, arg2_shape):
-					pass
-				elif (
-					(not arg0_shape and not arg1_shape)
-					or (not arg1_shape and not arg2_shape)
-					or (not arg0_shape and not arg2_shape)
-				): # two of the three are a scalar
-					pass
-				else:
-					arg0, arg1, arg2 = packed_args
-					if len(arg0_shape) != 6:
-						arg0 = pack_nchw_to_NCHWnc(self.builder_, arg0, 1, self.cfactor)
-					if len(arg1_shape) != 6:
-						arg1 = pack_nchw_to_NCHWnc(self.builder_, arg1, 1, self.cfactor)
-					if len(arg2_shape) != 6:
-						arg2 = pack_nchw_to_NCHWnc(self.builder_, arg2, 1, self.cfactor)
-					res = self.builder_.emit(relax.Call(call.op, (arg0, arg1, arg2)))
-			elif call.op.name == 'relax.reshape':
-				# Data in packed_args is passed in pack_nchw_to_NCHWnc
-				(data, shape) = packed_args
-				shape = topi.utils.get_const_tuple(shape)
-				assert len(shape) == 4 and shape[0] == 1 and shape[2] == 1 and shape[3] == 1, "only reshaping for broadcast is supported"
-				data = self.builder_.emit(call)
-				data = pad_channel(self.builder_, data, self.cfactor)
-				data = pack_nchw_to_NCHWnc(self.builder_, data, 1, self.cfactor)
-				res = data
-				# # self.unpack_transpose = False
-				# # N C H W n c
-				# data = bb.emit(relax.op.permute_dims(data, (0, 4, 1, 5, 2, 3)))
-				# # N n C c H W
-				# new_shape = _get_shape(call.args[0]) # N C H W
-				# res = pad_channel(self.builder_, data, new_shape[1])
-			elif call.op.name == 'relax.pad':
-				assert False, "pad"
-			# TODO: should I check which operations we are packing and make sure
-			# that they are all supported by VTA?
+				return relax.Call(value.op, new_args, value.attrs, value.sinfo_args), channels
+		return relax.Call(value.op, [unpad(a) for a in args], value.attrs, value.sinfo_args), None
 
-		if res is None:
-			res = relax.Call(call.op, packed_args, call.attrs)
+	attrs = {k: v for k, v in func.attrs.items()} if func.attrs is not None else None
+	with bb.function("main", func.params, attrs=attrs, pure=func.is_pure):
+		for block in func.body.blocks:
+			if not isinstance(block, relax.DataflowBlock):
+				raise ValueError("Only dataflow blocks are supported")
+			with bb.dataflow():
+				for binding in block.bindings:
+					if not isinstance(binding, relax.VarBinding):
+						raise ValueError("Only var bindings are supported")
+					value, channels = rewrite(binding.value)
+					if channels is not None:
+						tmp = bb.emit(value)
+						orig_channels[tmp] = channels
+						value = tmp
+					if isinstance(binding.var, relax.DataflowVar):
+						new_var = bb.emit(value, name_hint=binding.var.name_hint) if channels is None else value
+					else:
+						new_var = bb.emit_output(unpad(value), name_hint=binding.var.name_hint)
+					remap[binding.var] = new_var
+		bb.emit_func_output(sub(func.body.body))
+	return bb.get()["main"]
 
-		return res
+def _pad_in_packed_layout(mod: tvm.IRModule) -> tvm.IRModule:
+	"""relax.nn.pad has no FRelaxInferLayout, so ConvertLayout unpacks its input
+	and packs its output: layout_transform(pad(layout_transform(x))) becomes a
+	pad of the packed x (when the batch and channel dimensions are not padded)."""
+	unpack = relax.dpl.is_op("relax.layout_transform")(relax.dpl.wildcard())
+	pad = relax.dpl.is_op("relax.nn.pad")(unpack)
+	pack = relax.dpl.is_op("relax.layout_transform")(pad)
 
-# TODO: vedere cosa stampa su un modello vero i.e. ResNet
-# TODO: assert that the Module contains only the main function.
+	def rewriter(call, match):
+		x = match[unpack].args[0]
+		pad_call = match[pad]
+		width = [int(w) for w in pad_call.attrs.pad_width]
+		x_shape = _get_shape(x)
+		if len(x_shape) != 6 or width[:4] != [0, 0, 0, 0]:
+			return call
+		expected = list(x_shape)
+		expected[2] += width[4] + width[5]
+		expected[3] += width[6] + width[7]
+		if list(_get_shape(call)) != expected:
+			return call
+		return relax.op.nn.pad(x, width + [0, 0, 0, 0], pad_call.attrs.pad_mode, pad_call.attrs.pad_value)
+
+	mod = mod.clone()
+	for g_var, func in mod.functions_items():
+		if isinstance(func, relax.Function):
+			mod.update_func(g_var, relax.dpl.rewrite_call(pack, rewriter, func))
+	return mod
+
 @ir.transform.module_pass(opt_level=0)
 class GraphPack:
-	def __init__(self, bitpack_start: str = "relax.nn.max_pool2d", bitpack_end: str = "relax.nn.avg_pool2d") -> None:
-		self.bitpack_start = bitpack_start
-		self.bitpack_end = bitpack_end
+	"""Packs the VTA convolutions (and the operators around them) in the
+	NCHW1n16c layout with relax.transform.ConvertLayout.
+
+	NOTE: it needs the TVM in submodules/tvm (v0.20) with the backport of
+	apache/tvm#17599 in src/relax/op/tensor/binary.cc, without it
+	InferLayoutBinaryEwise crashes ("Cannot broadcast from 6 to 4") when both
+	operands of a binary operator are already packed (e.g. a residual addition
+	or the leaky ReLU max(x*a, x*b)), it calls CanProveLayoutTransform with the
+	6-D layout of an operand and its 4-D shape. Fixed upstream in v0.23 by
+	apache/tvm#17599 (CanProveLayoutTransform(InitialLayout(...), ...)).
+
+	ConvertLayout propagates the NCHW1n16c layout of the convolutions through
+	the element-wise operators (relax.bidi_shift gets the rule of the binary
+	operators in vtar.relax.op) and the channel concatenations. Two things are
+	missing:
+	  * relax.nn.pad has no FRelaxInferLayout, see _pad_in_packed_layout;
+	  * convolutions whose output channels are not a multiple of the block
+	    are not converted, they are padded with zero weights first
+	    (_pad_conv_channels).
+	Every conv2d whose channels are multiples of the block is converted,
+	including the floating point ones."""
+
+	def __init__(self, cfactor: int = 16):
+		self.cfactor = cfactor
 
 	def transform_module(self, mod: tvm.IRModule, _ctx: tvm.transform.PassContext) -> tvm.IRModule:
-		"""IRModule-level transformation"""
-
-		# https://matt.might.net/articles/a-normalization/
-		mod = relax.transform.Normalize()(mod) # should remove nested relax calls
-
-		rewriter = GraphPacker(mod, self.bitpack_start, self.bitpack_end)
+		mod = relax.transform.Normalize()(mod).clone()
 		for g_var, func in mod.functions_items():
 			if isinstance(func, relax.Function):
-				func = rewriter.visit_expr(func)
-				rewriter.builder_.update_func(g_var, func)
-		mod = rewriter.builder_.get()
-
-		return mod
-
-# The ``start_pack`` and ``stop_pack`` labels indicate where
-# to start and end the graph packing relay pass: in other words
-# where to start and finish offloading to VTA. Note that the start_pack and
-# stop_pack interval is exclusive on both ends (start_pack, stop_pack).
-
-# Graphpack expects to receive as input a quantized model at least in the
-# ``start_pack`` and ``stop_pack`` range. Also all operations in that range
-# shall be supported by VTA and the subgraph should be in A-Normal Form (ANF).
+				mod.update_func(g_var, _pad_conv_channels(func, self.cfactor))
+		c = self.cfactor
+		mod = relax.transform.ConvertLayout({
+			"relax.nn.conv2d": ["NCHW1n%dc" % c, "OIHW%do%di" % (c, c)],
+		})(mod)
+		mod = _pad_in_packed_layout(mod)
+		return relax.transform.DeadCodeElimination()(mod)
 
 ################################################################################
 
@@ -451,7 +360,7 @@ class RingSimplifier(relax.PyExprMutator):
 
 		if res is call:
 			new_args = [self.visit_expr(arg) for arg in call.args]
-			res = relax.Call(call.op, new_args, call.attrs)
+			res = relax.Call(call.op, new_args, call.attrs, call.sinfo_args)
 		return res
 
 @ir.transform.module_pass(opt_level=0)
@@ -503,7 +412,7 @@ class AddChainSimplifier(relax.PyExprMutator):
 			res = relax.op.add(new_var, relax.const(new_data))
 
 		if res is call:
-			res = relax.Call(call.op, new_args, call.attrs)
+			res = relax.Call(call.op, new_args, call.attrs, call.sinfo_args)
 		return res
 
 @ir.transform.module_pass(opt_level=0)
@@ -692,247 +601,310 @@ class RewriteBidiShift:
 
 		return mod
 
-def find_connected_linear_ops(
-	root_var: relax.Var,
-	bindings: Dict[relax.Var, relax.Expr],
-) -> Tuple[List[relax.Var], List[float]]:
-	connected_linear_ops = []
-	leaf_scales = []
+# Re-scale (RS) from "Speed up integer-arithmetic-only inference via
+# bit-shifting" (Song et al., Scientific Reports 15, 18765, 2025).
+#
+# The multipliers of a quantized element-wise layer M_i = s_i/s_y can only be
+# implemented with bit-shifts if they are powers of two. RS does not round the
+# multipliers (that changes the computed function by up to sqrt(2) per input),
+# it changes the *scales* themselves: the output scale of every element-wise
+# layer and of all its "relative" layers (the layers that produce its inputs,
+# traced backward through other element-wise layers) are moved as little as
+# possible (min ||delta s||_2) so that all their ratios become powers of two.
+# The new scale of a tensor must then be used everywhere: by the layer that
+# produces it (e.g. the y_scale of a convolution, whose requantization absorbs
+# the change, which is why ReScale must run before ReQuantize) and by every
+# layer that consumes it.
+#
+# Tensors that are related by Q(f(DQ(t, s)), s) with f in
+# _SCALE_PRESERVING_OPS (what the ONNX QDQ exporter leaves around ReLU and max
+# pooling) share the same scale: they form a "scale class" and are rescaled
+# together. This is how the additions of a ResNet stage are connected (the
+# output of an addition is, after a ReLU, the shortcut of the next one).
 
-	def _trace(var):
-		expr = bindings[var]
+# Operators f for which Q(f(DQ(t, s)), s) is the same integer function for any s.
+_SCALE_PRESERVING_OPS = ("relax.nn.relu", "relax.nn.max_pool2d", "relax.reshape")
 
-		if isinstance(expr, relax.Call) and hasattr(expr.op, "name"):
-			if expr.op.name == "relax.qnn.add": # Linear ops
-				connected_linear_ops.append(var)
-				(
-					a, s_a, z_a,
-					b, s_b, z_b,
-					s_c, z_c,
-				) = expr.args
+# For each operator the (scale argument, tensor argument) pairs, None is the
+# output of the operator.
+_QNN_SCALE_ARGS = {
+	"relax.qnn.conv2d": ((1, 0), (6, None)),
+	"relax.qnn.linear": ((1, 0), (6, None)),
+	"relax.qnn.avg_pool2d": ((1, 0), (3, None)),
+	"relax.qnn.add": ((1, 0), (4, 3), (6, None)),
+	"relax.quantize": ((1, None),),
+	"relax.dequantize": ((1, 0),),
+}
 
-				if (
-					(s_a.data.numpy() <= 0).any()
-					or (s_b.data.numpy() <= 0).any()
-					or (s_c.data.numpy() <= 0).any()
-				):
-					raise ValueError("All scales of quantized addition must be"
-						" strictly positive.")
-				if (z_c.data.numpy() != 0).all():
-					raise ValueError("Quantized addition with output zero point"
-						" different form zero is not supported.")
+class _UnionFind:
+	def __init__(self):
+		self.parent = {}
 
-				if isinstance(a, relax.Var):
-					expr = bindings[a]
-					if (
-						isinstance(expr, relax.Call)
-						and hasattr(expr.op, "name")
-						and expr.op.name != "relax.qnn.add"
-						and expr.op.name != "relax.nn.relu"
-					):
-						leaf_scales.append(s_a.data.numpy())
-					else:
-						_trace(a)
-				if isinstance(b, relax.Var):
-					expr = bindings[b]
-					if (
-						isinstance(expr, relax.Call)
-						and hasattr(expr.op, "name")
-						and expr.op.name != "relax.qnn.add"
-						and expr.op.name != "relax.nn.relu"
-					):
-						leaf_scales.append(s_b.data.numpy())
-					else:
-						_trace(b)
-			elif expr.op.name == "relax.nn.relu": # Homogeneous functions
-				_trace(expr.args[0])
+	def find(self, x):
+		self.parent.setdefault(x, x)
+		root = x
+		while not self.parent[root].same_as(root):
+			root = self.parent[root]
+		while not self.parent[x].same_as(root):
+			self.parent[x], x = root, self.parent[x]
+		return root
 
-	_trace(root_var)
-	return connected_linear_ops, leaf_scales
+	def union(self, x, y):
+		x, y = self.find(x), self.find(y)
+		if not x.same_as(y):
+			self.parent[y] = x
 
-def rebuild_tree(root_var: relax.Var, var2val: Dict, pots: List[int]) -> Dict[relax.Var, dict]:
-	# Use an iterator so we pop the exact n_i corresponding to the leaves in DFS
-	# order as the find_connected_linear_ops function does.
-	pot_iter = iter(pots)
-	tree_nodes = {}
+def _op_name(expr: relax.Expr) -> str:
+	return getattr(expr.op, "name", "") if isinstance(expr, relax.Call) else ""
 
-	def _trace(var: relax.Var, is_root: bool = False):
-		expr = var2val[var]
+def _dequantize_source(expr: relax.Expr, var2val: Dict) -> relax.Call:
+	"""If expr is f(...f(dequantize(t, s, z))) with every f scale preserving
+	returns the dequantize call, None otherwise."""
+	while True:
+		if isinstance(expr, relax.Var):
+			if expr not in var2val:
+				return None
+			expr = var2val[expr]
+		name = _op_name(expr)
+		if name == "relax.dequantize":
+			return expr
+		if name not in _SCALE_PRESERVING_OPS:
+			return None
+		expr = expr.args[0]
 
-		if isinstance(expr, relax.Call) and hasattr(expr.op, "name"):
-			if expr.op.name == "relax.qnn.add":
-				a, s_a, z_a, b, s_b, z_b, s_c, z_c = expr.args
+def _same_const(x: relax.Expr, y: relax.Expr) -> bool:
+	return (
+		isinstance(x, relax.Constant) and isinstance(y, relax.Constant)
+		and x.data.shape == y.data.shape
+		and (x.data.numpy() == y.data.numpy()).all()
+	)
 
-				node_info = {
-					"op": "qnn.add",
-					"is_root": is_root,
-				}
-				if is_root:
-					node_info["out_dtype"] = root_var.struct_info.dtype
+def power_of_two_exponent(m) -> int:
+	"""Returns n if the scalar m is exactly 2**n, None otherwise."""
+	m = numpy.asarray(m, dtype=numpy.float64)
+	if m.size != 1:
+		return None
+	mantissa, exponent = numpy.frexp(m.item())
+	return int(exponent) - 1 if mantissa == 0.5 else None
 
-				# Checks if leaves needs to be produced for LHS.
-				if isinstance(a, relax.Var):
-					expr_a = var2val.get(a)
-					if isinstance(expr_a, relax.Call) and getattr(expr_a.op, "name", "") in ["relax.qnn.add", "relax.nn.relu"]:
-						node_info["lhs_is_leaf"] = False
-						_trace(a)
-					else:
-						node_info["lhs_is_leaf"] = True
-						node_info["lhs_n"] = next(pot_iter)
-				else:
-					node_info["lhs_is_leaf"] = True
-					node_info["lhs_n"] = next(pot_iter)
+def rescale_scales(func: relax.Function, objective: str = "l2") -> Dict[relax.Var, Dict[int, relax.Constant]]:
+	"""Computes the re-scaled scales of func, returns for the bindings that
+	need it the new constants of their scale arguments. With objective "l2"
+	the scales are the closest to the original ones (as in the paper), with
+	"no_clip" they can only grow (so no tensor is clipped more than the
+	calibration decided) and are the closest in relative terms."""
+	var2val = relax.analysis.get_var2val(func)
+	bindings = [
+		(binding.var, binding.value)
+		for block in func.body.blocks for binding in block.bindings
+	]
 
-				# Checks if leaves needs to be produced for RHS.
-				if isinstance(b, relax.Var):
-					expr_b = var2val.get(b)
-					if isinstance(expr_b, relax.Call) and getattr(expr_b.op, "name", "") in ["relax.qnn.add", "relax.nn.relu"]:
-						node_info["rhs_is_leaf"] = False
-						_trace(b)
-					else:
-						node_info["rhs_is_leaf"] = True
-						node_info["rhs_n"] = next(pot_iter)
-				else:
-					node_info["rhs_is_leaf"] = True
-					node_info["rhs_n"] = next(pot_iter)
+	classes = _UnionFind()
+	refs = [] # (binding var, scale argument index, tensor var)
+	ref_positions = set() # (binding var, tensor argument index)
+	for var, expr in bindings:
+		name = _op_name(expr)
+		if (
+			name in _SCALE_PRESERVING_OPS and isinstance(expr.args[0], relax.Var)
+			and expr.args[0] in classes.parent
+		):
+			# The same operators directly on the quantized tensor (when the
+			# Q/DQ wrappers have already been removed).
+			classes.union(expr.args[0], var)
+			ref_positions.add((var, 0))
+			continue
+		if name not in _QNN_SCALE_ARGS:
+			continue
+		for s_idx, t_idx in _QNN_SCALE_ARGS[name]:
+			t = var if t_idx is None else expr.args[t_idx]
+			if isinstance(t, relax.Var):
+				refs.append((var, s_idx, t))
+				ref_positions.add((var, t_idx))
+				classes.find(t)
+		if name == "relax.quantize":
+			_, s, z = expr.args
+			dq = _dequantize_source(expr.args[0], var2val)
+			if (
+				dq is not None and isinstance(dq.args[0], relax.Var)
+				and _same_const(dq.args[1], s) and _same_const(dq.args[2], z)
+			):
+				classes.union(dq.args[0], var)
 
-				tree_nodes[var] = node_info
+	# The scale of a class can be changed only if all the scales that refer to
+	# it are the same per-tensor constant, if it is produced inside the
+	# function (not a parameter) and if its integer values are not used by
+	# operators that do not know about its scale (or returned).
+	scale_of = {}
+	fixed = set()
+	produced = set()
+	for var, s_idx, t in refs:
+		c = classes.find(t)
+		s = var2val[var].args[s_idx]
+		if t.same_as(var):
+			produced.add(c)
+		if not isinstance(s, relax.Constant) or s.data.numpy().size != 1:
+			fixed.add(c)
+			continue
+		s = float(s.data.numpy().reshape(()))
+		if scale_of.setdefault(c, s) != s:
+			fixed.add(c)
+	for var, expr in bindings:
+		if not isinstance(expr, relax.Call):
+			continue
+		for i, arg in enumerate(expr.args):
+			if isinstance(arg, relax.Var) and arg in classes.parent and (var, i) not in ref_positions:
+				fixed.add(classes.find(arg))
+			if isinstance(arg, relax.Tuple):
+				fixed.update(classes.find(f) for f in arg.fields if f in classes.parent)
+	for var, expr in bindings:
+		if isinstance(expr, relax.Tuple):
+			fixed.update(classes.find(f) for f in expr.fields if f in classes.parent)
+	for t in relax.analysis.free_vars(func.body.body):
+		if t in classes.parent:
+			fixed.add(classes.find(t))
+	fixed.update(c for c in scale_of if c not in produced)
 
-			elif expr.op.name == "relax.nn.relu":
-				node_info = {
-					"op": "nn.relu",
-					"is_root": is_root,
-				}
-				if is_root:
-					node_info["out_dtype"] = root_var.struct_info.dtype
+	# Element-wise layers connected by the classes of their inputs and outputs.
+	groups = _UnionFind()
+	add_outputs = []
+	for var, expr in bindings:
+		if _op_name(expr) != "relax.qnn.add":
+			continue
+		a, b = expr.args[0], expr.args[3]
+		out = classes.find(var)
+		add_outputs.append(out)
+		for t in (a, b):
+			if isinstance(t, relax.Var):
+				groups.union(out, classes.find(t))
+	last_add = {groups.find(out): out for out in add_outputs}
+	members = defaultdict(list)
+	for c in list(groups.parent):
+		members[groups.find(c)].append(c)
 
-				_trace(expr.args[0])
-				tree_nodes[var] = node_info
+	new_scale = {}
+	for root, cs in members.items():
+		# The paper starts from the last element-wise layer, its output scale
+		# is s_y (any reference gives the same set of solutions).
+		ref = last_add[groups.find(root)]
+		others = [c for c in cs if not c.same_as(ref)]
+		fixed_cs = [c for c in cs if c in fixed]
+		if len(fixed_cs) > 1:
+			print("ReScale: skipping a group with %d scales that cannot be changed" % len(fixed_cs))
+			continue
+		if fixed_cs:
+			# Only the other scales can move: each one independently to the
+			# closest power of two multiple of the fixed one.
+			ref = fixed_cs[0]
+			others = [c for c in cs if not c.same_as(ref)]
+			s_y = numpy.float32(scale_of[ref])
+			s_i = numpy.array([scale_of[c] for c in others], numpy.float64)
+			n = numpy.log2(s_i / s_y)
+			lo, hi = numpy.floor(n), numpy.ceil(n)
+			n = numpy.where(numpy.abs(2**lo * s_y - s_i) <= numpy.abs(2**hi * s_y - s_i), lo, hi)
+		else:
+			s_i = numpy.array([scale_of[c] for c in others], numpy.float64)
+			if objective == "l2":
+				s_y, n = vtar_utils.rescale_scales(scale_of[ref], s_i)
+			elif objective == "no_clip":
+				s_y, n = vtar_utils.rescale_scales_no_clip(scale_of[ref], s_i)
+			else:
+				raise ValueError("Unknown objective %s" % objective)
+			s_y = numpy.float32(s_y)
+		new_scale[ref] = s_y
+		for c, n_c in zip(others, n):
+			# Multiplying by a power of two is exact so the ratios of the
+			# float32 scales are exactly powers of two.
+			new_scale[c] = numpy.float32(s_y * numpy.float32(2.0**n_c))
 
-	_trace(root_var, is_root=True)
-
-	return tree_nodes
+	updates = defaultdict(dict)
+	for var, s_idx, t in refs:
+		c = classes.find(t)
+		if c in new_scale:
+			expr = var2val[var]
+			old = expr.args[s_idx].data.numpy()
+			updates[var][s_idx] = relax.const(numpy.full_like(old, new_scale[c]))
+			# The (int32) bias of a convolution is quantized with scale
+			# x_scale*w_scale, it must follow the new input scale.
+			if (
+				_op_name(expr) in ("relax.qnn.conv2d", "relax.qnn.linear")
+				and s_idx == 1 and len(expr.args) == 9
+			):
+				b = expr.args[8].data.numpy()
+				ratio = numpy.float64(old.reshape(())) / numpy.float64(new_scale[c])
+				b = numpy.round(b.astype(numpy.float64) * ratio)
+				updates[var][8] = relax.const(b.astype(expr.args[8].data.dtype))
+	return updates
 
 @relax.expr_functor.mutator
 class ReScaleMutator(relax.PyExprMutator):
-
-	def visit_function_(self, func: relax.Function) -> relax.Function:
-		# Instead of roots_and_pots, we now track all individual nodes of the tree
-		self.tree_nodes: Dict[relax.Var, dict] = {}
-		self.already_connected_linear_ops: Set[relax.Var] = set()
-		self.var2val: Dict[relax.Var, relax.Expr] = relax.analysis.get_var2val(func)
-
-		return super().visit_function_(func)
-
-	def visit_dataflow_block_(self, block: relax.DataflowBlock) -> relax.DataflowBlock:
-		# Backward pass: identify roots and build the configuration dictionary
-		for binding in reversed(block.bindings):
-			var, expr = binding.var, binding.value
-			if isinstance(expr, relax.Call) and getattr(expr.op, "name", "") == "relax.qnn.add":
-
-				if var in self.already_connected_linear_ops:
-					continue
-
-				connected_linear_ops, leaf_scales = find_connected_linear_ops(var, self.var2val)
-
-				self.already_connected_linear_ops.update(connected_linear_ops)
-
-				(
-					_, _, _,
-					_, _, _,
-					s_y, _,
-				) = self.var2val[connected_linear_ops[0]].args
-
-				pots = vtar_utils.optimize_scales(s_y.data.numpy().item(), numpy.array(leaf_scales))
-
-				# Update the mutator's node mapping with all nodes in this specific tree
-				tree_dict = rebuild_tree(var, self.var2val, pots)
-				self.tree_nodes.update(tree_dict)
-
-		# Standard forward pass mutation over bindings using our mapping
-		return super().visit_dataflow_block_(block)
-
-	def _build_leaf(self, arg: relax.Expr, zero_point: relax.Expr, n: int) -> relax.Expr:
-		"""Helper method: Emits (a - z_a) << n / >> -n"""
-		val_i32 = self.builder_.emit(relax.op.astype(arg, "int32"))
-		if isinstance(zero_point, relax.Constant) and (zero_point.data.numpy() == 0).all():
-			diff = val_i32
-		else:
-			zp_i32 = self.builder_.emit(relax.op.astype(zero_point, "int32"))
-			diff = self.builder_.emit(relax.op.subtract(val_i32, zp_i32))
-
-		n_val = int(n)
-		if n_val > 0:
-			shift_const = relax.const(n_val, "int32")
-			return self.builder_.emit(relax.op.left_shift(diff, shift_const))
-		elif n_val < 0:
-			shift_amount = -n_val
-			rounding_bias = relax.const(1 << (shift_amount - 1), "int32")
-			diff_rounded = self.builder_.emit(relax.op.add(diff, rounding_bias))
-			shift_const = relax.const(shift_amount, "int32")
-			return self.builder_.emit(relax.op.right_shift(diff_rounded, shift_const))
-		else:
-			return diff
+	def __init__(self, mod: ir.IRModule, updates: Dict[relax.Var, Dict[int, relax.Constant]]):
+		super().__init__(mod)
+		self.updates = updates
 
 	def visit_var_binding_(self, binding: relax.VarBinding) -> None:
-		# If the currently visited variable is part of an optimized tree
-		if binding.var in self.tree_nodes:
-			info = self.tree_nodes[binding.var]
-			expr = self.var2val[binding.var]
-
-			if info["op"] == "qnn.add":
-				a, s_a, z_a, b, s_b, z_b, s_c, z_c = expr.args
-
-				# `self.visit_expr()` acts as a lookup. If `a` or `b` are internal nodes
-				# they will correctly return the newly mapped int32 variables generated previously.
-				if info["lhs_is_leaf"]:
-					lhs = self._build_leaf(self.visit_expr(a), self.visit_expr(z_a), info["lhs_n"])
-				else:
-					lhs = self.visit_expr(a)
-
-				if info["rhs_is_leaf"]:
-					rhs = self._build_leaf(self.visit_expr(b), self.visit_expr(z_b), info["rhs_n"])
-				else:
-					rhs = self.visit_expr(b)
-
-				res = self.builder_.emit(relax.op.add(lhs, rhs))
-
-			elif info["op"] == "nn.relu":
-				inner_expr = self.visit_expr(expr.args[0])
-				res = self.builder_.emit(relax.op.nn.relu(inner_expr))
-
-			# If this is the root of the tree, it is finally cast back to the original datatype
-			if info["is_root"]:
-				out_dtype = info["out_dtype"]
-				# Enforce "int32" type for minimum/maximum bounds to match the type of `res`
-				res = self.builder_.emit(relax.op.minimum(res, relax.const(tir.max_value(out_dtype).value, "int32")))
-				res = self.builder_.emit(relax.op.maximum(relax.const(tir.min_value(out_dtype).value, "int32"), res))
-				res = self.builder_.emit(relax.op.astype(res, out_dtype))
-
-			# Rebind the original variable ID to the AST
-			if isinstance(binding.var, relax.DataflowVar):
-				new_var = self.builder_.emit(res, name_hint=binding.var.name_hint)
-			else:
-				new_var = self.builder_.emit_output(res, name_hint=binding.var.name_hint)
-
-			self.set_var_remap(binding.var.vid, new_var)
-			return
-
-		# Fallback to standard AST propagation for operations outside of the qnn.add trees
-		super().visit_var_binding_(binding)
+		if binding.var not in self.updates:
+			return super().visit_var_binding_(binding)
+		call = binding.value
+		args = [self.visit_expr(arg) for arg in call.args]
+		for i, s in self.updates[binding.var].items():
+			args[i] = s
+		res = relax.Call(call.op, args, call.attrs, call.sinfo_args)
+		if isinstance(binding.var, relax.DataflowVar):
+			new_var = self.builder_.emit(res, name_hint=binding.var.name_hint)
+		else:
+			new_var = self.builder_.emit_output(res, name_hint=binding.var.name_hint)
+		self.set_var_remap(binding.var.vid, new_var)
 
 @ir.transform.module_pass(opt_level=0)
 class ReScale:
-	def transform_module(self, mod, ctx):
-		rewriter = ReScaleMutator(mod)
+	"""Makes the multipliers of the quantized additions powers of two by
+	re-scaling the tensors involved (see above). Must run before ReQuantize and
+	LowerQNNOps, that lower the additions with bit-shifts only."""
+	def __init__(self, objective: str = "l2"):
+		self.objective = objective
 
+	def transform_module(self, mod, ctx):
+		# update_func modifies the module in place, which would also change
+		# the module of the caller.
+		mod = mod.clone()
 		for global_var, func in mod.functions.items():
 			if isinstance(func, relax.Function):
-				updated_func = rewriter.visit_expr(func)
-				updated_func = relax.analysis.remove_all_unused(updated_func)
-				rewriter.builder_.update_func(global_var, updated_func)
+				updates = rescale_scales(func, self.objective)
+				if updates:
+					func = ReScaleMutator(mod, updates).visit_expr(func)
+					mod.update_func(global_var, func)
+		return mod
 
-		return rewriter.builder_.get()
+def shift_qnn_add(call: relax.Call) -> relax.Expr:
+	"""Lowers a qnn.add whose multipliers are powers of two with integer
+	additions and bit-shifts only (correctly rounded, half up), returns None if
+	the multipliers are not powers of two."""
+	a, a_s, a_zp, b, b_s, b_zp, c_s, c_zp = call.args
+	if not all(isinstance(s, relax.Constant) for s in (a_s, b_s, c_s)):
+		return None
+	c_s_float = c_s.data.numpy().astype(numpy.float64)
+	n_a = power_of_two_exponent(a_s.data.numpy().astype(numpy.float64) / c_s_float)
+	n_b = power_of_two_exponent(b_s.data.numpy().astype(numpy.float64) / c_s_float)
+	if n_a is None or n_b is None:
+		return None
+	# c = round(2**n_a (a - a_zp) + 2**n_b (b - b_zp)) + c_zp
+	#   = ((a - a_zp) << (n_a - m)) + ((b - b_zp) << (n_b - m)) >> -m (rounded)
+	m = min(n_a, n_b, 0)
+	def term(x, zp, shift):
+		res = x.astype("int32")
+		if not (zp.data.numpy() == 0).all():
+			res -= const_astype(zp, "int32")
+		if shift:
+			res = relax.op.left_shift(res, relax.const(shift, "int32"))
+		return res
+	res = term(a, a_zp, n_a - m) + term(b, b_zp, n_b - m)
+	if m < 0:
+		res += relax.const(1 << (-m - 1), "int32")
+		res = relax.op.right_shift(res, relax.const(-m, "int32"))
+	if not (c_zp.data.numpy() == 0).all():
+		res += const_astype(c_zp, "int32")
+	dtype = call.struct_info.dtype
+	return clamp(res, int(tir.min_value(dtype).value), int(tir.max_value(dtype).value)).astype(dtype)
 
 @ir.transform.module_pass(opt_level=0)
 class RewriteQDQPatterns:
@@ -1077,6 +1049,10 @@ def requantize(s: relax.Constant, x: relax.Expr, z: relax.Constant) -> relax.Exp
 	res = clamp(res, -128., 127.).astype("int8")
 	return res
 
+# Maximum right shift of a single VTA ALU SHR instruction (the shift amount is
+# a signed VTA_LOG_ACC_WIDTH = 5 bit number in the hardware).
+MAX_ALU_SHIFT = 15
+
 def reshape_if_needed(x: relax.Constant, shape: Tuple[int, int, int, int]) -> relax.Constant:
 	x_np = x.data.numpy()
 	# FIXME: GrapPhack breaks if scalar are reshaped to (1, 1, 1, 1)...
@@ -1086,7 +1062,12 @@ def reshape_if_needed(x: relax.Constant, shape: Tuple[int, int, int, int]) -> re
 @relax.expr_functor.mutator
 class ReQuantizeMutator(relax.PyExprMutator):
 	def visit_call_(self, call: relax.Call) -> relax.Call:
-		# Instead of roots_and_pots, we now track all individual nodes of the tree
+		if getattr(call.op, "name", "") == "relax.qnn.add":
+			# Additions with power of two multipliers (see ReScale), the others
+			# are left to LowerQNNOps.
+			res = shift_qnn_add(call)
+			if res is not None:
+				return res
 		if getattr(call.op, "name", "") == "relax.qnn.conv2d":
 			(
 				x, x_s, x_zp,
@@ -1099,11 +1080,18 @@ class ReQuantizeMutator(relax.PyExprMutator):
 			b = call.args[8].data.numpy() if len(call.args) == 9 else numpy.array((), dtype=numpy.int32)
 
 			n, w, b = vtar_utils.re_quantize(x_s, w_s, y_s, w.data.numpy(), w_zp.data.numpy(), b)
-			w = relax.const(w)
-			b = relax.const(b)
+			# The shift amount of the VTA ALU is only VTA_SHR_ARG_BIT_WIDTH =
+			# VTA_LOG_ACC_WIDTH = 5 bits (signed) in the hardware, i.e. at most
+			# 15 to the right (the C++ fast simulator does not truncate it).
+			# Bigger shifts are split in two (floor shifts compose exactly:
+			# (x >> 15) >> (n - 15) == x >> n), see MAX_ALU_SHIFT. Very big
+			# ones happen for "dead" channels with a tiny weight scale (e.g.
+			# 2**-42 in YOLOv3): since |acc| < 2**29 shifting by 30 gives the
+			# same result (zero).
+			n = numpy.maximum(n, -2 * MAX_ALU_SHIFT)
+			if (n > MAX_ALU_SHIFT + 1).any():
+				raise ValueError("Left shifts bigger than %d are not supported" % (MAX_ALU_SHIFT + 1))
 
-			x_ones = relax.op.ones_like(x)
-			w_ones = relax.op.ones_like(w)
 			x_zp_int = reshape_if_needed(const_astype(x_zp, "int32"), (1, -1, 1, 1))
 			w_zp_int = reshape_if_needed(const_astype(w_zp, "int32"), (1, -1, 1, 1))
 
@@ -1115,6 +1103,38 @@ class ReQuantizeMutator(relax.PyExprMutator):
 			# TODO: implement "scalarization" of tensors with all the same value.
 			kwargs = vtar_relax.op.qnn.conv2d_attrs_to_dict(call.attrs)
 			kwargs["out_dtype"] = "int32"
+
+			# A per-tensor input zero point with constant weights (activations
+			# quantized with uint8 like YOLOv3 from the ONNX model zoo): since
+			# conv(x - x_zp, w) = conv(x, w) - x_zp*sum(w) when the padding is
+			# done with x_zp (the real 0), the padding is made explicit (VTA
+			# can only pad with zeros) and the correction is folded in the bias.
+			# This avoids computing conv(ones_like(x), w) at run time.
+			fold_x_zp = not x_zp_zero and w_zp_zero and x_zp.data.numpy().size == 1
+			if fold_x_zp:
+				x_zp_val = int(x_zp.data.numpy().reshape(()))
+				if b.size == 0:
+					b = numpy.zeros(w.shape[0], numpy.int32)
+				correction = x_zp_val * w.astype(numpy.int64).sum(axis=(1, 2, 3))
+				b = (b.astype(numpy.int64) - correction).astype(numpy.int32)
+				padding = [int(p) for p in kwargs["padding"]]
+				if len(padding) == 1:
+					padding *= 4
+				elif len(padding) == 2:
+					padding *= 2
+				top, left, bottom, right = padding
+				if top or left or bottom or right:
+					x = relax.op.nn.pad(
+						x, (0, 0, 0, 0, top, bottom, left, right),
+						pad_value=float(x_zp_val))
+					kwargs["padding"] = (0, 0, 0, 0)
+				x_zp_zero = True
+
+			w = relax.const(w)
+			b = relax.const(b)
+			x_ones = relax.op.ones_like(x)
+			w_ones = relax.op.ones_like(w)
+
 			res = relax.op.nn.conv2d(x, w, **kwargs)
 			if not x_zp_zero:
 				res -= x_zp_int*relax.op.nn.conv2d(x_ones, w, **kwargs)
@@ -1128,15 +1148,38 @@ class ReQuantizeMutator(relax.PyExprMutator):
 			# We negate it because when the exponent of the two is negative we
 			# we want the direction of the shift to be positive (right direction
 			# of the number line.)
+			if n.ndim == 0:
+				# Per-tensor: a scalar shift that VTA encodes as an immediate
+				# (like the old ioa_requantize), M* = 2**n.
+				n_val = int(n)
+				if n_val < 0:
+					res += relax.const(1 << (-n_val - 1), "int32")
+					first = min(-n_val, MAX_ALU_SHIFT)
+					res = relax.op.right_shift(res, relax.const(first, "int32"))
+					if -n_val > first:
+						res = relax.op.right_shift(res, relax.const(-n_val - first, "int32"))
+				elif n_val > 0:
+					res = relax.op.left_shift(res, relax.const(n_val, "int32"))
+				if (y_zp.data.numpy() != 0).any():
+					res += const_astype(y_zp, "int32")
+				return clamp(res, -128, 127).astype("int8")
 			shift_dir = -n.reshape(1, -1, 1, 1)
-			res = vtar_relax.op.bidi_shift(res, relax.const(shift_dir))
 			# This implements round to nearest after multiplication because the
 			# semantics of x >> n is floor(x*2**(-n)) and to get round(x*2**(-n))
-			# we need to do x + 2^(n-1) >> n.
+			# we need to do x + 2^(n-1) >> n, i.e. the rounding term must be
+			# added *before* the shift (as the old ioa_requantize did).
 			is_right_shift = shift_dir > 0
 			any_right_shift = (is_right_shift).any()
 			if any_right_shift:
-				res += relax.op.where(relax.const(is_right_shift), relax.const(2**(numpy.abs(n)-1)), relax.const(0))
+				# The max avoids 1 << -1 on the lanes that are not right shifts,
+				# which are zeroed by the where anyway.
+				half = numpy.left_shift(1, numpy.maximum(shift_dir - 1, 0))
+				half = numpy.where(is_right_shift, half, 0).astype(numpy.int32)
+				res += relax.const(half)
+			first = numpy.minimum(shift_dir, MAX_ALU_SHIFT).astype(shift_dir.dtype)
+			res = vtar_relax.op.bidi_shift(res, relax.const(first))
+			if (shift_dir > first).any():
+				res = vtar_relax.op.bidi_shift(res, relax.const((shift_dir - first).astype(shift_dir.dtype)))
 			if (y_zp.data.numpy() != 0).any():
 				# The conditional reshape is needed because the dlight schedule is
 				# fragile (also the transform that binds scalars does not recognize
@@ -1213,6 +1256,8 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 				res.astype("float32"),
 				reshape_if_needed(y_zp, (1, -1, 1, 1))
 			)
+		elif op_name == "relax.qnn.add" and shift_qnn_add(call) is not None:
+			res = shift_qnn_add(call)
 		elif op_name == "relax.qnn.add":
 			(
 				a, a_s, a_zp,

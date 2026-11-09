@@ -1,5 +1,5 @@
 import copy
-from typing import Dict, Tuple, Set
+from typing import Dict, List, Tuple, Set
 
 import onnx
 
@@ -68,7 +68,14 @@ def rewrite_loop_to_arange(
 
     limit_name = sub_node.input[0]
     start_name = sub_node.input[1]
-    delta_name = div_node.input[1]
+    # The delta must be taken from the Add in the loop body (same type as
+    # start and limit, int32 in YOLOv3) and not from the Div of the trip count
+    # (which is float) because Range requires all inputs to have the same type.
+    add_node = next(n for n in loop_body.node if n.op_type == "Add")
+    prev_name = loop_body.input[2].name
+    if prev_name not in add_node.input: return
+    delta_name = next(i for i in add_node.input if i != prev_name)
+    if delta_name not in init_map: return # must come from the outer scope
 
     if limit_name == start_name or limit_name == delta_name or start_name == delta_name: return
 
@@ -208,11 +215,13 @@ def onnx_term_graph_rewrite(
     onnx.checker.check_model(new_model)
     return new_model
 
-model = onnx.load(r"C:\Users\Diego\Downloads\yolov3-12-int8.onnx")
-new_model = onnx_term_graph_rewrite(model, rewrite_loop_to_arange)
-onnx.save(new_model, r"C:\Users\Diego\Downloads\yolov3-range-12-int8.onnx")
-new_model = onnx_term_graph_rewrite(model, lambda *args: None)
-
-# import vtar.relax.frontend.onnx
-# mod = vtar.relax.frontend.onnx.from_onnx(new_model)
-# mod.show()
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Rewrites the Loop based ranges of the ONNX model zoo YOLOv3 into Range.")
+    parser.add_argument("input", help="e.g. yolov3-12-int8.onnx")
+    parser.add_argument("output", help="e.g. yolov3-range-12-int8.onnx")
+    args = parser.parse_args()
+    model = onnx.load(args.input)
+    new_model = onnx_term_graph_rewrite(model, rewrite_loop_to_arange)
+    onnx.save(new_model, args.output)

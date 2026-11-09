@@ -1779,3 +1779,50 @@ def FixSelectCondition(func, mod, ctx):
     )
 
     return func.with_body(new_body)
+
+
+@tvm.tir.transform.prim_func_pass(opt_level=0)
+def BindVirtualThreads(func: tir.PrimFunc, mod, ctx) -> tir.PrimFunc:
+    """Turns the loops annotated with "vtar.vthread" by the VTA schedule (see
+    vtar.dlight.Conv2DPrime) into virtual threads with the "cthread" tag, like
+    the old VTA stack did. Unlike "vthread", with "cthread" InjectVirtualThread
+    does not share the code among threads but replicates whole coproc_scope and
+    coproc_uop_scope blocks per thread, which is what lets CoProcSync pipeline
+    the load, compute and store modules. It must run after FlattenBuffer (the
+    loop is still a serial loop for the block lowering, so that the TensorIR
+    regions are computed per thread) and before InjectVirtualThread."""
+    def postorder(stmt):
+        if isinstance(stmt, tir.For) and "vtar.vthread" in stmt.annotations:
+            iter_var = tir.IterVar(
+                tvm.ir.Range.from_min_extent(stmt.min, stmt.extent),
+                stmt.loop_var, tir.IterVar.ThreadIndex, "cthread")
+            return tir.AttrStmt(iter_var, "virtual_thread", stmt.extent, stmt.body)
+        return None
+    return func.with_body(tir.stmt_functor.ir_transform(func.body, None, postorder, ["tir.For"]))
+
+
+@tvm.tir.transform.prim_func_pass(opt_level=0)
+def UnrollVirtualThreadLoops(func: tir.PrimFunc, mod, ctx) -> tir.PrimFunc:
+    """InjectVirtualThread replicates the coproc blocks of a "cthread" with a
+    loop over the threads when the blocks contain loops. This pass unrolls
+    those loops in a sequence of per thread blocks, so that CoProcSync puts
+    dependency tokens between the blocks of different threads, e.g.
+    [load t0][load t1][gemm t0][gemm t1], allowing the load of t1 to run in
+    parallel with the gemm of t0 (latency hiding)."""
+    scope_keys = ("coproc_scope", "coproc_uop_scope")
+    def is_vthread_loop(stmt) -> bool:
+        if not (isinstance(stmt, tir.For) and isinstance(stmt.extent, tir.IntImm)):
+            return False
+        body = stmt.body
+        return isinstance(body, tir.AttrStmt) and body.attr_key in scope_keys
+    def postorder(stmt):
+        if is_vthread_loop(stmt):
+            n = int(stmt.extent)
+            begin = stmt.min
+            bodies = [
+                tir.stmt_functor.substitute(stmt.body, {stmt.loop_var: begin + i})
+                for i in range(n)
+            ]
+            return tir.SeqStmt(bodies) if n > 1 else bodies[0]
+        return None
+    return func.with_body(tir.stmt_functor.ir_transform(func.body, None, postorder, ["tir.For"]))

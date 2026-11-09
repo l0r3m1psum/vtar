@@ -840,59 +840,17 @@ def test_trivial_graphpack():
                 R.output(gv)
             return gv
 
-    mod = ConvModel
-    # R.layout_transform is R.reshape followed by R.permute_dims
-    mod = relax.transform.ConvertLayout({
+    # Without bidi_shift and with multiple of 16 channels GraphPack is just
+    # ConvertLayout.
+    mod1 = vtar.relax.transform.GraphPack()(ConvModel)
+    mod2 = relax.transform.DeadCodeElimination()(relax.transform.ConvertLayout({
         "relax.nn.conv2d": ["NCHW1n16c", "OIHW16o16i"],
-    })(mod)
-    mod.show()
-    # TODO: convert vtar.relax.transform.GraphPack to use R.layout_transform
-
-    # TODO: check that the dimension factoring is correct, why in
-    # https://tvm.apache.org/docs/v0.16.0/topic/vta/tutorials/optimize/convolution_opt.html#sphx-glr-topic-vta-tutorials-optimize-convolution-opt-py
-    # they use also BLOCK_OUT
-    # To interpret look at test_benchmark_topi_conv2d.py:run_conv2d
-    # H=56, W=56, I=64, O=64, kH=3, kW=3
-    @I.ir_module
-    class ConvModelPacked:
-        @R.function
-        def main(
-                x: R.Tensor((1, 64, 56, 56), dtype="int8"),
-                conv1_weight: R.Tensor((64, 64, 3, 3), dtype="int8"),
-                conv1_bias: R.Tensor((1, 64, 1, 1), dtype="int32")
-            ) -> R.Tensor((1, 64, 56, 56), dtype="int32"):
-            R.func_attr({"num_input": 1})
-            with R.dataflow():
-                lv = R.nn.max_pool2d(x)
-                lv1 = R.reshape(lv, R.shape([1, 1, 4, 16, 56, 56]))
-                #             (1//BATCH,      64//BLOCK_IN, 56, 56, BATCH,     BLOCK_IN)
-                lv2: R.Tensor((1//1,   64//16, 56, 56, 1,  16), dtype="int8") = R.permute_dims(lv1, axes=[0, 2, 4, 5, 1, 3])
-
-                lv3 = R.reshape(conv1_weight, R.shape([4, 16, 4, 16, 3, 3]))
-                #             (64//BLOCK_IN,  64//BLOCK_IN, 3,  3,  BLOCK_IN,  BLOCK_IN)
-                lv4: R.Tensor((64//16, 64//16, 3,  3,  16, 16), dtype="int8") = R.permute_dims(lv3, axes=[0, 2, 4, 5, 1, 3])
-                lv5 = R.nn.conv2d(lv2, lv4, strides=1, padding=1, dilation=1, data_layout="NCHW1n16c", kernel_layout="OIHW16o16i", out_layout="NCHW1n16c", out_dtype="int32")
-
-                lv6 = R.reshape(conv1_bias, R.shape([1, 1, 4, 16, 1, 1]))
-                #             (1,             64//BLOCK_IN, 1,  1,  1,         BLOCK_IN)
-                lv7: R.Tensor((1,      64//16, 1,  1,  1,  16), dtype="int32") = R.permute_dims(lv6, axes=[0, 2, 4, 5, 1, 3])
-                lv8 = R.add(lv5, lv7)
-
-                lv9 = R.permute_dims(lv8, axes=[0, 4, 1, 5, 2, 3])
-                lv10 = R.reshape(lv9, R.shape([1, 64, 56, 56]))
-                gv = R.nn.avg_pool2d(lv10)
-
-                R.output(gv)
-            return gv
-
-    mod1 = ir.transform.Sequential([
-        vtar.relax.transform.GraphPack(),
-        relax.transform.CanonicalizeBindings(), # removes redundant assignments
-    ])(ConvModel)
-    mod2 = ConvModelPacked
-    mod1.show()
-    mod2.show()
+    })(ConvModel))
     ir.assert_structural_equal(mod1, mod2)
+    convs = []
+    relax.analysis.post_order_visit(mod1["main"], lambda e: convs.append(e)
+        if isinstance(e, relax.Call) and getattr(e.op, "name", "") == "relax.nn.conv2d" else None)
+    assert len(convs) == 1 and str(convs[0].attrs.data_layout) == "NCHW1n16c"
 
 def test_trivial_remove_unnecessary_dequantize_quantize_wrapping():
     @I.ir_module
@@ -1293,6 +1251,97 @@ def test_simple_rescale():
 
     numpy.testing.assert_allclose(q_err, q_err_ioa)
 
+def test_rescale():
+    # Same residual sub-graph as test_simple_rescale but with scales whose
+    # ratios are not powers of two. Re-scale must move the scales of the
+    # convolutions and of the additions (not just round the multipliers of the
+    # additions) so the result stays as accurate as the floating point
+    # requantization. The last convolution (with a bias) consumes a tensor whose
+    # scale is changed, its bias must follow.
+    def c(v, dtype="float32"): return relax.const(v, dtype)
+    zero = c(0, "int8")
+    sq = c(1/127)
+    sw = c(1/9/127) # the box filter weights are 127
+    s1, s2, s3, s4, sy, s5 = c(0.0091), c(0.0123), c(0.0171), c(0.0107), c(0.0229), c(0.03)
+    bias = 1.0
+    q_bias = c(numpy.array([round(bias / (0.0229 / 9 / 127))], "int32"), "int32")
+    w = c(numpy.full((1, 1, 3, 3), 127, "int8"), "int8")
+    box = numpy.broadcast_to(1/9, (1, 1, 3, 3)).astype("float32")
+
+    @R.function
+    def main(
+        x1: R.Tensor((1, 1, 10, 10), dtype="float32"),
+        x2: R.Tensor((1, 1, 10, 10), dtype="float32"),
+        x3: R.Tensor((1, 1, 10, 10), dtype="float32"),
+    ):
+        with R.dataflow():
+            c1 = R.nn.conv2d(x1, R.const(box), padding=(1,1))
+            c2 = R.nn.conv2d(x2, R.const(box), padding=(1,1))
+            r1 = R.nn.relu(R.add(c1, c2))
+            c3 = R.nn.conv2d(x3, R.const(box), padding=(1,1))
+            a2 = R.add(c3, r1)
+            gv = R.add(R.nn.conv2d(a2, R.const(box), padding=(1,1)), R.const(bias))
+            R.output(gv)
+        return gv
+
+    @R.function
+    def q_main(
+        x1: R.Tensor((1, 1, 10, 10), dtype="float32"),
+        x2: R.Tensor((1, 1, 10, 10), dtype="float32"),
+        x3: R.Tensor((1, 1, 10, 10), dtype="float32"),
+    ):
+        with R.dataflow():
+            q1 = R.quantize(x1, sq, zero)
+            q2 = R.quantize(x2, sq, zero)
+            q3 = R.quantize(x3, sq, zero)
+            c1 = R.qnn.conv2d(q1, sq, zero, w, sw, zero, s1, zero, padding=(1,1))
+            c2 = R.qnn.conv2d(q2, sq, zero, w, sw, zero, s2, zero, padding=(1,1))
+            a1 = R.qnn.add(c1, s1, zero, c2, s2, zero, s3, zero)
+            # ReLU as exported by ONNX QDQ (the scale is preserved)
+            r1 = R.quantize(R.nn.relu(R.dequantize(a1, s3, zero)), s3, zero)
+            c3 = R.qnn.conv2d(q3, sq, zero, w, sw, zero, s4, zero, padding=(1,1))
+            a2 = R.qnn.add(c3, s4, zero, r1, s3, zero, sy, zero)
+            c4 = R.qnn.conv2d(a2, sy, zero, w, sw, zero, s5, zero, q_bias, padding=(1,1))
+            gv = R.dequantize(c4, s5, zero)
+            R.output(gv)
+        return gv
+
+    q_mod = ir.IRModule({"main": q_main})
+    rs_mod = vtar.relax.transform.ReScale()(q_mod)
+
+    # All the multipliers of the additions are now powers of two, and the
+    # tensors keep a single scale (e.g. a1 and r1).
+    var2val = relax.analysis.get_var2val(rs_mod["main"])
+    scale_of = {}
+    for var, expr in var2val.items():
+        if getattr(expr.op, "name", "") == "relax.qnn.add":
+            sa, sb, sc = (expr.args[i].data.numpy().item() for i in (1, 4, 6))
+            assert vtar.relax.transform.power_of_two_exponent(sa/sc) is not None
+            assert vtar.relax.transform.power_of_two_exponent(sb/sc) is not None
+            scale_of[expr.args[0]] = sa
+            scale_of[expr.args[3]] = sb
+            scale_of[var] = sc
+        if getattr(expr.op, "name", "") == "relax.qnn.conv2d":
+            assert scale_of.setdefault(var, expr.args[6].data.numpy().item()) == expr.args[6].data.numpy().item()
+
+    zero_pipeline = relax.get_pipeline("vtar_zero") # To legalize bidi_shift
+    vm = relax.VirtualMachine(tvm.compile(ir.IRModule({"main": main})), tvm.cpu())
+    q_vm = relax.VirtualMachine(tvm.compile(zero_pipeline(vtar.relax.transform.LowerQNNOps()(q_mod))), tvm.cpu())
+    iao_mod = vtar.relax.transform.LowerQNNOps()(vtar.relax.transform.ReQuantize()(rs_mod))
+    # Integer-arithmetic-only: no multiplication (by M) and no rounding left.
+    ops = set()
+    relax.analysis.post_order_visit(iao_mod["main"], lambda e: ops.add(getattr(e.op, "name", "")) if isinstance(e, relax.Call) else None)
+    assert not ops & {"relax.multiply", "relax.round", "relax.qnn.add"}, ops
+    iao_vm = relax.VirtualMachine(tvm.compile(zero_pipeline(iao_mod)), tvm.cpu())
+
+    for _ in range(10):
+        x = [tvm.nd.array(rng.random((1, 1, 10, 10)).astype("float32")) for _ in range(3)]
+        res = vm["main"](*x).numpy()
+        q_err = numpy.abs(res - q_vm["q_main"](*x).numpy()).max()
+        iao_err = numpy.abs(res - iao_vm["q_main"](*x).numpy()).max()
+        # Within a few quantization steps of the floating point requantization.
+        assert iao_err < q_err + 2 * s5.data.numpy(), (q_err, iao_err)
+
 
 # ONNX tests ###################################################################
 
@@ -1391,16 +1440,6 @@ def test_onnx_import_simple_bottleneck():
     mod.show()
     mod = vtar.relax.transform.LowerQNNOps()(mod)
     mod.show()
-    try:
-        # NOTE: this is bugged since it can't handle addition the addition of the
-        # skip connection in InferLayoutBinaryEwise
-        # https://daobook.github.io/tvm/docs/arch/convert_layout.html
-        mod = relax.transform.ConvertLayout({
-            "relax.nn.conv2d": ["NCHW1n16c", "OIHW16o16i"],
-        })(mod)
-        raise ValueError("This should not be reached because ConvertLayout is bugged")
-    except tvm.error.TVMError:
-        pass
     mod = vtar.relax.transform.GraphPack()(mod)
     mod = relax.get_pipeline('vtar_zero')(mod)
     mod.show()

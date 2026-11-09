@@ -23,8 +23,13 @@ def init_callback():
     sys.path.append('/usr/local/lib/python3.6/dist-packages')
     import pynq
 
-    driver = pynq.xlnk.Xlnk()
-    print(driver.cma_stats())
+    # pynq.xlnk was removed in PYNQ 2.7 (CMA is managed by XRT there).
+    try:
+        import pynq.xlnk
+        driver = pynq.xlnk.Xlnk()
+        print(driver.cma_stats())
+    except ImportError:
+        driver = None
 
     rails = pynq.get_rails()
     # power = voltage * current
@@ -42,11 +47,27 @@ def init_callback():
     def program_fpga(file_name: str) -> None:
         path = tvm.get_global_func("tvm.rpc.server.workpath")(file_name)
 
-        driver.xlnk_reset()
+        if driver is not None:
+            driver.xlnk_reset()
 
-        if not pynq.pl.PL.bitfile_name:
-            # TODO: how do I reset the PL do download another bitstream?
-            pynq.Bitstream(path).download()
+        # Always (re)program: PYNQ loads its base overlay at boot, so checking
+        # PL.bitfile_name would leave VTA unprogrammed. Overlay also applies
+        # the PL clocks from the .hwh uploaded next to the .bit.
+        # RPC calls run in a worker thread without an asyncio event loop, which
+        # PYNQ >= 2.7 (XRT device) needs.
+        import asyncio
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+        try:
+            pynq.Overlay(path, download=True)
+        except Exception:
+            # The message is lost when crossing the RPC boundary, log it here.
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            raise
 
     @tvm.register_func("tvm.contrib.vta.start_recording", override=True)
     def start_recording(interval: float) -> None:
@@ -55,9 +76,15 @@ def init_callback():
     @tvm.register_func("tvm.contrib.vta.stop_recording", override=True)
     def stop_recording() -> Tuple:
         recorder.stop()
-        # return recorder._data, recorder._columns
         # NOTE: it seems that only tvm.nd.array can be returned from RPC functions
-        return tvm.nd.array(numpy.array(recorder._data), tvm.cpu())
+        # recorder._data is always empty in PYNQ >= 2.7, the samples are in
+        # recorder.frame. Columns: [time (s), Mark, 12V, 1V2, INT] (power in W).
+        frame = recorder.frame
+        if len(frame) == 0:
+            return tvm.nd.array(numpy.zeros((0, 5)), tvm.cpu())
+        t = (frame.index - frame.index[0]).total_seconds().to_numpy()
+        data = numpy.column_stack((t, frame.to_numpy()))
+        return tvm.nd.array(data.astype("float64"), tvm.cpu())
 
     @tvm.register_func("tvm.contrib.vta.reset_recording", override=True)
     def reset_recording() -> None:

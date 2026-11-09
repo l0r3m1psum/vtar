@@ -15,9 +15,7 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         tvm.tir.transform.Simplify(),
         tvm.tir.transform.LowerOpaqueBlock(), # This together with ConvertBlocksToOpaque removes Block and BlockRealize nodes.
         tvm.tir.transform.FlattenBuffer(),
-        tvm.tir.transform.InjectVirtualThread(),
-        tvm.tir.transform.Simplify(),
-        transform.LoopFission(),
+        transform.BindVirtualThreads,
         ########################################################################
         # transform.InjectConv2DTransposeSkip(), # TODO
         transform.InjectDMAIntrin2(),
@@ -30,7 +28,20 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         # transform.InjectCoProcSync(), # NOTE: this was probably just used for development
         transform.ReplaceVTAVar(),
         transform.CoProcSync(), # This inserts the coproc_(dep_push|dep_pop|sync|read_barrier|write_barrier)
+        # Must run before InjectVirtualThread: in the single thread view the
+        # ALU operations can be made in-place (required by VTA), after the
+        # injection the buffer of the other thread is still alive.
         tvm.tir.transform.StorageRewrite(),
+        # Virtual threads are injected after the coproc scopes and their
+        # dependency tokens have been created (like in the old TVM, where
+        # InjectVirtualThread was a phase 2 pass) so that every thread gets
+        # its own load/compute/store blocks, each with its own tokens, which
+        # lets the modules work on different threads in parallel.
+        tvm.tir.transform.InjectVirtualThread(),
+        transform.UnrollVirtualThreadLoops,
+        tvm.tir.transform.ConvertSSA(), # The unrolled copies reuse the loop variables.
+        tvm.tir.transform.Simplify(),
+        transform.LoopFission(),
         transform.InjectDebug(),
         transform.InjectALUIntrin(),
         tvm.tir.transform.LowerDeviceStorageAccessInfo(),
@@ -41,11 +52,12 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         tvm.tir.transform.MakePackedAPI(),
     ])
 
-def get_actual_pipeline():
+def get_actual_pipeline(v_threads: int = 1):
+    """v_threads > 1 enables virtual threading for latency hiding."""
     return tvm.transform.Sequential([
         tvm.tir.transform.ForceNarrowIndexToInt32(),
         tvm.dlight.ApplyDefaultSchedule(
-            dlight.Conv2DPrime(),
+            dlight.Conv2DPrime(v_threads),
         ),
         transform.FixSelectCondition,
         get_vtar_tir_transform(),

@@ -59,7 +59,7 @@ vta_fsim = ctypes.CDLL("vta_fsim")
 env = vtar.get_env()
 target = tvm.target.Target(env.target, host=env.target_host)
 
-def compile(name: str, end: str) -> None:
+def compile(name: str) -> None:
 	seq = tvm.transform.Sequential([
 		# In case there is a symbolic batch dimension.
 		# relax.transform.BindSymbolicVars({"N": 1}),
@@ -74,8 +74,8 @@ def compile(name: str, end: str) -> None:
 		# Some constant folding needs to be performed before graphpack
 		# because TVM does not now how to execute NCHWnc convolution
 		relax.transform.FoldConstant(),
-		vtar.relax.transform.GraphPack(bitpack_end=end),
-		# GraphPack inserts some reshape, permute and pad that can be
+		vtar.relax.transform.GraphPack(),
+		# GraphPack inserts layout transforms of constants that can be
 		# folded away.
 		relax.transform.FoldConstant(), # TODO: should be done in GraphPack
 		vtar.relax.transform.AddChainSimplify(), # This should be CommutativeOpsSympolicSimplify
@@ -117,8 +117,8 @@ def compile(name: str, end: str) -> None:
 		)
 	)
 
-# compile("resnet50-v1-12-int8", "relax.nn.avg_pool2d")
-compile("resnet18_int8_per_channel", "relax.mean")
+# compile("resnet50-v1-12-int8")
+compile("resnet18_int8_per_channel")
 raise SystemExit(0)
-compile("resnet18_int8_per_tensor", "relax.mean")
-compile("resnet18_int8_per_network", "relax.mean")
+compile("resnet18_int8_per_tensor")
+compile("resnet18_int8_per_network")

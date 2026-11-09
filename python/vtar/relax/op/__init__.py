@@ -15,6 +15,11 @@ def infer_struct_info_bidi_shift_op(call: relax.Call, ctx: relax.BlockBuilder) -
 
 ir.register_op_attr("relax.bidi_shift", "FPurity", True)
 ir.register_op_attr("relax.bidi_shift", "FInferStructInfo", infer_struct_info_bidi_shift_op)
+# Same layout rule (for ConvertLayout) as the other binary broadcast operators.
+# InferLayoutOutput can't be constructed from Python, hence the C++ rule of
+# relax.right_shift is reused.
+ir.register_op_attr("relax.bidi_shift", "FRelaxInferLayout",
+    ir.Op.get("relax.right_shift").get_attr("FRelaxInferLayout"))
 bidi_shift_op = ir.Op.get("relax.bidi_shift")
 bidi_shift_op.set_num_inputs(2)
 bidi_shift_op.add_argument("data", "Tensor", "The input tensor.")

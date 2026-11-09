@@ -20,6 +20,8 @@ def customize_legalize_conv2d(bb: relax.BlockBuilder, call: relax.Call) -> relax
 	dilation = topi.utils.get_const_tuple(call.attrs.dilation)
 	layout = call.attrs.data_layout
 	out_dtype = call.attrs.out_dtype
+	if out_dtype is None or str(out_dtype) in ("", "void"):
+		out_dtype = call.struct_info.dtype
 	# for conv2d
 	kernel_layout = call.attrs.kernel_layout
 	# For conv2d_NCHWnc

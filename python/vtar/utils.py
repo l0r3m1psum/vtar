@@ -76,7 +76,14 @@ def re_quantize(
     s_star_w = M_star/M*s_w
     assert (s_star_w >= s_w).all()
     mm = s_w/s_star_w
-    q_star_w = mm * (q_w - z_w) + z_w
+    # Per-axis quantization: the scales and zero points are vectors along the
+    # output channel axis (axis 0) of the weight, hence they must be reshaped to
+    # broadcast against it.
+    w_axis_shape = (-1,) + (1,)*(q_w.ndim - 1)
+    mm_w = mm.reshape(w_axis_shape) if mm.ndim == 1 else mm
+    z_w = numpy.asarray(z_w)
+    z_w = z_w.reshape(w_axis_shape) if z_w.ndim == 1 else z_w
+    q_star_w = mm_w * (q_w - z_w) + z_w
     q_star_b = mm * q_b
 
     int8, int32 = numpy.int8, numpy.int32
@@ -125,3 +132,34 @@ def optimize_scales(s_y: float, s_i: numpy.ndarray) -> numpy.ndarray:
             best_result = n
 
     return best_result.astype(int)
+
+def rescale_scales(s_y: float, s_i: numpy.ndarray) -> Tuple[float, numpy.ndarray]:
+    """
+    Re-scale (RS): returns the new output scale s_y* and the exponents n such
+    that the new input scales are s_i* = 2**n * s_y*, with (s_y*, s_i*) the
+    closest (in L2 norm) to (s_y, s_i).
+    """
+    n = optimize_scales(s_y, s_i)
+    # argmin_x (x - s_y)**2 + sum_i (2**n_i x - s_i)**2
+    s_y_new = (s_y + numpy.sum(2.0**n * s_i)) / (1 + numpy.sum(4.0**n))
+    return s_y_new, n
+
+def rescale_scales_no_clip(s_y: float, s_i: numpy.ndarray) -> Tuple[float, numpy.ndarray]:
+    """
+    Like rescale_scales but every scale can only grow (no extra clipping of
+    the tensors), minimizing the largest relative growth.
+    """
+    s = numpy.concatenate(((s_y,), s_i))
+    # Every scale is 2**e_i * r for some r, with 2**e_i * r >= s_i. For a
+    # given r the best e_i is ceil(log2(s_i/r)) and the growth of each scale is
+    # periodic in log2(r) with period 1, so it is enough to try r = s_j*2**-k
+    # (the r that make one of the scales unchanged).
+    best = None
+    for r in s:
+        e = numpy.ceil(numpy.log2(s / r) - 1e-12)
+        growth = numpy.max(2.0**e * r / s)
+        if best is None or growth < best[0]:
+            best = (growth, r, e)
+    _, r, e = best
+    s_y_new = 2.0**e[0] * r
+    return s_y_new, (e[1:] - e[0]).astype(int)

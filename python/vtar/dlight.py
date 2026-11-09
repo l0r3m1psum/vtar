@@ -350,8 +350,68 @@ def not_in(sch, block_rv: tir.schedule.BlockRV, rvs: List[tir.schedule.BlockRV])
     res = all(not block.same_as(sch.get(rv)) for rv in rvs)
     return res
 
+def _divisors(n: int) -> list:
+    return [d for d in range(1, n + 1) if n % d == 0]
+
+def choose_conv2d_tiles(
+    env, c_o_ext: int, i_ext: int, j_ext: int, kh: int, kw: int,
+    stride_h: int, stride_w: int, n_alu: int, v_threads: int,
+    max_hw: int = 196,
+) -> tuple:
+    """Tiles (in blocks of output channels, rows and columns) that divide the
+    loops and fit in the SRAM, maximizing the work per tile (h*w*oc, i.e. the
+    reuse of the loaded weights and inputs).
+
+    Sizes are counted in VTA vectors/matrices (BATCH=1):
+      acc: h*w*oc (+ oc per argument cache of the ALU ops) <= ACC depth
+      inp: ((h-1)*s+kh)*((w-1)*s+kw) per input channel block <= INP depth
+      wgt: oc*kh*kw per input channel block <= WGT depth
+    With virtual threads the input tile is replicated per thread, and the
+    output channels are split between the threads.
+    """
+    acc_depth = env.ACC_BUFF_SIZE // (env.BATCH * env.BLOCK_OUT * env.ACC_WIDTH // 8)
+    inp_depth = env.INP_BUFF_SIZE // (env.BATCH * env.BLOCK_IN * env.INP_WIDTH // 8)
+    wgt_depth = env.WGT_BUFF_SIZE // (env.BLOCK_OUT * env.BLOCK_IN * env.WGT_WIDTH // 8)
+    best = None
+    for oc in _divisors(c_o_ext):
+        if v_threads > 1 and oc % v_threads != 0:
+            continue
+        if oc * kh * kw > wgt_depth:
+            continue
+        for h in _divisors(i_ext):
+            for w in _divisors(j_ext):
+                if h * w > max_hw:
+                    continue
+                if h * w * oc + n_alu * oc > acc_depth:
+                    continue
+                inp = ((h - 1) * stride_h + kh) * ((w - 1) * stride_w + kw)
+                if inp * v_threads > inp_depth:
+                    continue
+                # Prefer more work per tile, then wider rows (longer DMA
+                # bursts). With equal work a kh x kw > 1 kernel prefers bigger
+                # spatial tiles (less of the input halo is loaded twice), a 1x1
+                # kernel has no halo and prefers more output channels (more
+                # reuse of the input tile). Measured on the ZCU104 with the
+                # ResNet-18 convolutions.
+                if kh * kw > 1:
+                    key = (h * w * oc, h * w, w, oc)
+                else:
+                    key = (h * w * oc, oc, h * w, w)
+                if best is None or key > best[0]:
+                    best = (key, (oc // v_threads if v_threads > 1 else oc, h, w))
+    if best is None:
+        raise ValueError("No tiling of the conv2d fits in the SRAM")
+    return best[1]
+
 # Modeled after https://github.com/apache/tvm/blob/v0.23.0/python/tvm/dlight/adreno/convolution.py
 class Conv2DPrime(VTAScheduleRule):
+    def __init__(self, v_threads: int = 1) -> None:
+        """v_threads > 1 splits the outer output channel loop in virtual threads
+        so that the load, compute and store modules of VTA can work in parallel
+        (latency hiding), synchronized with the dependency queues."""
+        super().__init__()
+        self.v_threads = v_threads
+
     def apply(
         self,
         func: tir.PrimFunc,
@@ -420,28 +480,21 @@ class Conv2DPrime(VTAScheduleRule):
             b_o, c_o, i, j, b_i, c_i, # NOĤŴno (all S)
             k_o, d_i, d_j, k_i        # IRSi   (all R)
         ) = sch.get_loops(conv2d_rv)
-        # TODO: determine this splits such that the maximum amount of SRAM is used.
-        # Right now we are using numbers tuned ad-hoc for ResNet.
         c_o_ext = int(sch.get(c_o).extent)
         j_ext = int(sch.get(j).extent)
+        i_ext = int(sch.get(i).extent)
         b_block = 1 // env.BATCH
-        # NOTE: For some reason If the number of output channels is too big the
-        # code outputs all -128 and 127 i.e. before clipping values with high
-        # absolute value are generated. To solve this problem we have make the
-        # oc_block bigger. Maybe some sort of overflow or underflow of the
-        # accumulator?
-        oc_block = (
-            64 // env.BLOCK_OUT
-            if c_o_ext % (128 // env.BLOCK_OUT) != 0 else
-            128 // env.BLOCK_OUT
-            if c_o_ext % (256 // env.BLOCK_OUT) != 0 else
-            256 // env.BLOCK_OUT
-            if c_o_ext % (512 // env.BLOCK_OUT) != 0 else
-            512 // env.BLOCK_OUT
-        )
+        # The tiles are chosen to divide the loops (otherwise T.where can't be
+        # tensorized) and to fit in the SRAM.
+        kh, kw = int(sch.get(d_i).extent), int(sch.get(d_j).extent)
+        data_shape = sch.get(data_cache_rv).reads[0].buffer.shape
+        in_h, in_w = int(data_shape[2]), int(data_shape[3])
+        stride_h = (in_h - kh) // (i_ext - 1) if i_ext > 1 else 1
+        stride_w = (in_w - kw) // (j_ext - 1) if j_ext > 1 else 1
+        oc_block, h_block, w_block = choose_conv2d_tiles(
+            env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,
+            len(remaining_block_rvs), self.v_threads)
         ic_block = 16 // env.BLOCK_IN
-        h_block = 7
-        w_block = 7 if j_ext % 14 != 0 else 14
         b_out, b_inn = sch.split(b_o, (None, b_block))
         oc_out, oc_inn = sch.split(c_o, (None, oc_block))
         y_out, y_inn = sch.split(i, (None, h_block))
@@ -454,6 +507,22 @@ class Conv2DPrime(VTAScheduleRule):
             b_i, c_i, k_i # SSR
 
         )
+
+        # Virtual threading (latency hiding): the outer output channel loop is
+        # turned into vthread.x, InjectVirtualThread then interleaves the
+        # threads and CoProcSync synchronizes load/compute/store with the
+        # dependency queues, so that the modules can work on different threads
+        # in parallel. The loop is only annotated here and converted to a
+        # thread binding by vtar.tir.transform.BindVirtualThreads after the
+        # scheduling: sch.bind before compute_at makes TensorIR relax the
+        # regions over the thread (every thread would compute all channels)
+        # and sch.bind after it fails the compact dataflow check.
+        # If it is not divisible T.where is generated which is then lowered to
+        # an "if" which we can't compile!
+        if self.v_threads > 1 and sch.get(oc_out).extent % self.v_threads == 0:
+            tx, oc_out = sch.split(oc_out, (self.v_threads, None))
+            sch.reorder(tx, b_out)
+            sch.annotate(tx, "vtar.vthread", 1)
 
         conv2d_init_rv = sch.decompose_reduction(conv2d_rv, ic_out)
         sch.compute_at(data_cache_rv, ic_out, preserve_unit_loops=False)
@@ -471,6 +540,16 @@ class Conv2DPrime(VTAScheduleRule):
             if isinstance(block.body.value, tir.Select):
                 lhs_idx, rhs_idx = rhs_idx, lhs_idx
 
+            sch.set_scope(remaining_block_rv, 0, env.acc_scope)
+            sch.reverse_compute_at(remaining_block_rv, x_out, preserve_unit_loops=True)
+            sch.annotate(sch.get_loops(remaining_block_rv)[-5], env.alu, 0)
+
+            # The cache read of a function argument (e.g. bias or per-axis
+            # shifts) is created after its consumer has been placed in the tile
+            # so that it loads only the region that the consumer needs. If it
+            # is placed first with reverse_compute_at, having no producer, it
+            # covers all the output channels and so does the consumer, which
+            # breaks the tiling of the output channels used by virtual threads.
             remaining_block_cache_rv = None
             if isinstance(lhs, tir.BufferLoad):
                 if lhs.buffer in arg_buffers:
@@ -479,28 +558,16 @@ class Conv2DPrime(VTAScheduleRule):
                 if rhs.buffer in arg_buffers:
                     remaining_block_cache_rv = sch.cache_read(remaining_block_rv, rhs_idx, env.acc_scope)
             if remaining_block_cache_rv:
-                sch.reverse_compute_at(remaining_block_cache_rv, x_out, preserve_unit_loops=True)
+                # In the tile, so that it shares the allocation of the
+                # accumulator with the ALU operations (StorageRewrite) as the
+                # ALU intrinsics require.
+                sch.compute_at(remaining_block_cache_rv, x_out, preserve_unit_loops=True)
                 sch.annotate(sch.get_loops(remaining_block_cache_rv)[-5], env.dma_copy, 0)
-
-            sch.set_scope(remaining_block_rv, 0, env.acc_scope)
-            sch.reverse_compute_at(remaining_block_rv, x_out, preserve_unit_loops=True)
-            sch.annotate(sch.get_loops(remaining_block_rv)[-5], env.alu, 0)
 
         for output_rv in output_rvs:
             # No need to set_scope
             sch.reverse_compute_at(output_rv, x_out, preserve_unit_loops=True)
             sch.annotate(sch.get_loops(output_rv)[-4], env.dma_copy, 0)
-
-        # vthreads double the memory usage. Hence this must be taken into
-        # account.
-        v_threads = 2
-        # If it is not divisible T.where is generated which is then lowered to
-        # an "if" which we can't compile!
-        if sch.get(oc_out).extent % v_threads == 0:
-            _, tx = sch.split(oc_out, (None, v_threads))
-            sch.reorder(tx, b_out)
-            if False:
-                sch.bind(tx, "vthread.x")
 
         init_loops = sch.get_loops(conv2d_init_rv)
         ij_init = sch.fuse(init_loops[-2], init_loops[-1])

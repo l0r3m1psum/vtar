@@ -32,10 +32,12 @@ def main() -> None:
     if Flags.verbose in args.flags:
         transforms.append(tvm.ir.transform.PrintIR())
     transforms.append(vtar.relax.transform.RewriteQDQPatterns())
-    if Flags.requantize in args.flags:
-        transforms.append(vtar.relax.transform.ReQuantize())
+    # ReScale changes the output scales of the convolutions, so it must come
+    # before ReQuantize.
     if Flags.rescale in args.flags:
         transforms.append(vtar.relax.transform.ReScale())
+    if Flags.requantize in args.flags:
+        transforms.append(vtar.relax.transform.ReQuantize())
     transforms.append(vtar.relax.transform.LowerQNNOps())
     transforms.append(tvm.relax.transform.FoldConstant())
     if Flags.verbose in args.flags:
