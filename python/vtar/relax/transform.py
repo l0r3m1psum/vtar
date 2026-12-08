@@ -144,13 +144,11 @@ class GraphPack:
 	"""Packs the VTA convolutions (and the operators around them) in the
 	NCHW1n16c layout with relax.transform.ConvertLayout.
 
-	NOTE: it needs the TVM in submodules/tvm (v0.20) with the backport of
-	apache/tvm#17599 in src/relax/op/tensor/binary.cc, without it
+	NOTE: it needs TVM >= v0.23 (apache/tvm#17599): before it
 	InferLayoutBinaryEwise crashes ("Cannot broadcast from 6 to 4") when both
 	operands of a binary operator are already packed (e.g. a residual addition
 	or the leaky ReLU max(x*a, x*b)), it calls CanProveLayoutTransform with the
-	6-D layout of an operand and its 4-D shape. Fixed upstream in v0.23 by
-	apache/tvm#17599 (CanProveLayoutTransform(InitialLayout(...), ...)).
+	6-D layout of an operand and its 4-D shape.
 
 	ConvertLayout propagates the NCHW1n16c layout of the convolutions through
 	the element-wise operators (relax.bidi_shift gets the rule of the binary

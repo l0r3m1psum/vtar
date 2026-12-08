@@ -66,7 +66,7 @@ def main():
         outputs_quant = session_quant.run(None, {input_name: images_np})[0]
         predictions_quant = np.argmax(outputs_quant, axis=1)
 
-        outputs_tvm = vm["main"](tvm.nd.array(images_np, dev)).numpy()
+        outputs_tvm = vm["main"](tvm.runtime.tensor(images_np, dev)).numpy()
         pred_tvm = np.argmax(outputs_tvm, axis=1)
 
         correct_tvm += (pred_tvm == labels.numpy()).sum()

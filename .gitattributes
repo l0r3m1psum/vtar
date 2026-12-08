@@ -1,0 +1,3 @@
+# The shell scripts run on the board (remote.bat copies them from the working
+# tree), they must keep LF line endings also with core.autocrlf=true.
+*.sh text eol=lf

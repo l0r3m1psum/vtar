@@ -1,15 +1,15 @@
 @echo off
 
 REM TODO: provide a way to restore the previous PATH
-set errorlevel=0
-call .\config.bat
-if not exist .\config.bat set errorlevel=1
-if %errorlevel% neq 0  (
+REM NOTE: never "set errorlevel=...", the variable hides the exit code of the
+REM commands from %ERRORLEVEL% (and the build scripts that check it).
+if not exist .\config.bat (
 	echo Please create 'config.bat' file that sets the installdir environment variable. 1>&2
 	echo Example: 1>&2
 	echo set "installdir=D:" 1>&2
 	exit /b 1
 )
+call .\config.bat
 
 FOR /F "tokens=*" %%a in ('where git') do (
 	set "gitpath=%%~dpa"
@@ -22,7 +22,7 @@ if %errorlevel% neq 0 (
 )
 
 REM We set the path to the Windows' default to avoid "interferences" from outside programs
-set "PATH=%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\"
+set "PATH=%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\;%SYSTEMROOT%\System32\OpenSSH\"
 
 set "PATH=%gitpath%;%installdir%\Programs\TVM\lib;%installdir%\Programs\LLVM\bin;%installdir%\Programs\Python;%installdir%\Appdata\Roaming\Python\Python311\Scripts;%PATH%"
 
@@ -49,6 +49,9 @@ set "HOME=workaround_for_get_bitstream_path"
 REM Because tvm.contrib.get_cc does not add .exe at the end of the path
 set CXX=clang++
 set CC=clang
+REM tvm.contrib.cc passes --target=%TVM_WIN_TARGET% (default x86_64, not an
+REM MSVC triple) to clang when it links the modules on Windows.
+set "TVM_WIN_TARGET=x86_64-pc-windows-msvc"
 
 where /q python
 if %ERRORLEVEL% equ 0 (

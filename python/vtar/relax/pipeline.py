@@ -62,7 +62,9 @@ def customize_legalize_avg_pool2d(bb: relax.BlockBuilder, call: relax.Call) -> r
 			pool_size,
 			strides,
 			dilation,
-			padding[-2:] if len(padding) == 4 else padding
+			padding[-2:] if len(padding) == 4 else padding,
+			layout=layout,
+			out_layout=out_layout,
 		)
 	else:
 		# Taken from relax.transform.legalize_ops.nn._nn_avg_pool2d
@@ -99,7 +101,7 @@ def vtar_zero_pipeline():
 						"relax.nn.conv2d": vtar.relax.pipeline.customize_legalize_conv2d,
 						"relax.nn.avg_pool2d": vtar.relax.pipeline.customize_legalize_avg_pool2d,
 						"relax.bidi_shift": customize_legalize_bidi_shift,
-					}, True
+					}, enable_warning=True
 				),
 				relax.transform.AnnotateTIROpPattern(),
 				relax.transform.FoldConstant(),
@@ -132,7 +134,7 @@ def vtar_actual_pipeline():
 					"relax.nn.conv2d": vtar.relax.pipeline.customize_legalize_conv2d,
 					"relax.nn.avg_pool2d": vtar.relax.pipeline.customize_legalize_avg_pool2d,
 					"relax.bidi_shift": customize_legalize_bidi_shift,
-				}, True
+				}, enable_warning=True
 			),
 			relax.transform.FuseTIR(),
 			# TODO: identify which transformations are necessary from the "default" pipeline

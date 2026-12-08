@@ -221,7 +221,7 @@ def conv2d(
         args.append(B)
 
     attrs = ir.make_node(
-        "DictAttrs",
+        "ir.DictAttrs",
         strides=strides,
         padding=padding,
         dilation=dilation,
@@ -321,7 +321,7 @@ def avg_pool2d(
     op = ir.Op.get("relax.qnn.avg_pool2d")
     args = (x, x_scale, x_zero_point, y_scale, y_zero_point)
     attrs = ir.make_node(
-        "DictAttrs",
+        "ir.DictAttrs",
         pool_size=pool_size,
         strides=strides,
         padding=padding,

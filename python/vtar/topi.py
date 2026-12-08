@@ -1,3 +1,4 @@
+import re
 from tvm import topi
 from tvm import te
 from tvm import tir
@@ -60,15 +61,19 @@ def avg_pool2d_int(
 	dilation: Tuple[int, int],
 	padding: Tuple[int, int],
 	count_include_pad: bool = False,
-	layout: str = "NCHW", # TODO: handle factored layouts
+	layout: str = "NCHW",
 	out_layout: str = "NCHW",
 ) -> te.Tensor:
+	"""Integer average pooling (rounding toward zero) in the NCHW layout or in
+	the packed NCHW{n}n{c}c layout (H and W are the axes 2 and 3 in both)."""
 
 	# TODO: it should be trivial to add support for dilation
 	assert dilation == (1, 1)
-	assert layout == "NCHW"
-	assert out_layout == "NCHW"
+	assert re.match(r"^NCHW(\d+n\d+c)?$", layout), layout
+	assert out_layout == layout, (layout, out_layout)
 	assert not count_include_pad
+	ndim = len(data.shape)
+	assert ndim == (4 if layout == "NCHW" else 6), (layout, data.shape)
 
 	pool_h, pool_w = pool_size
 	N = te.const(pool_h * pool_w, data.dtype)
@@ -96,7 +101,7 @@ def avg_pool2d_int(
 	dist_avg_reducer = te.comm_reducer(reducer_intr, reducer_identity, name="dist_avg")
 
 	if any(padding):
-		pad_data = topi.nn.pad(data, (0, 0, padding[0], padding[1]))
+		pad_data = topi.nn.pad(data, (0, 0, padding[0], padding[1]) + (0,) * (ndim - 4))
 	else:
 		pad_data = data
 
@@ -105,23 +110,24 @@ def avg_pool2d_int(
 	pad_data_shape = topi.utils.get_const_tuple(pad_data.shape)
 	oheight = (pad_data_shape[2] - pool_h) // hstride + 1
 	owidth = (pad_data_shape[3] - pool_w) // wstride + 1
-	oshape = (dshape[0], dshape[1], oheight, owidth)
+	oshape = (dshape[0], dshape[1], oheight, owidth) + dshape[4:]
+
+	def window(n, c, h, w, *block):
+		return pad_data[(n, c, h*hstride + ry, w*wstride + rx) + block]
 
 	sum_quot, sum_rem = te.compute(
 		oshape,
-		lambda n, c, h, w: dist_avg_reducer(
-			(
-				te.truncdiv(pad_data[n, c, h*hstride + ry, w*wstride + rx], N),
-				te.truncmod(pad_data[n, c, h*hstride + ry, w*wstride + rx], N)
-			),
+		lambda *idx: dist_avg_reducer(
+			(te.truncdiv(window(*idx), N), te.truncmod(window(*idx), N)),
 			axis=[ry, rx]
 		),
 		name="pool_distributive_accum"
 	)
+	# NOTE: sum_quot and sum_rem already have the output shape (they used to
+	# be indexed with h*hstride, out of bounds for strides bigger than 1).
 	res = te.compute(
 		oshape,
-		lambda n, c, h, w: sum_quot[n, c, h*hstride, w*wstride]    \
-			+ te.truncdiv(sum_rem[n, c, h*hstride, w*wstride], N),
+		lambda *idx: sum_quot[idx] + te.truncdiv(sum_rem[idx], N),
 		name="res"
 	)
 
@@ -250,6 +256,9 @@ def sq_ioa_conv2d_NCHWnc_from_workload(
 		out_dtype=wl.out_dtype,
 	)
 
-	func = te.create_prim_func((data, kernel, bias, scale,  res))
+	# An immediate scale is not a parameter (old TVM versions ignored the int
+	# in the argument list, newer ones reject it).
+	args = (data, kernel, bias, res) if imm_scale else (data, kernel, bias, scale, res)
+	func = te.create_prim_func(args)
 
 	return func

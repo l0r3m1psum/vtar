@@ -57,8 +57,8 @@ def test_blocked_load_store():
 
     mod = sch.mod
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
-    A = tvm.nd.array((rng.uniform(size=shape)*10).astype(env.acc_dtype), dev)
-    B = tvm.nd.array(numpy.zeros(shape, dtype=env.out_dtype), dev)
+    A = tvm.runtime.tensor((rng.uniform(size=shape)*10).astype(env.acc_dtype), dev)
+    B = tvm.runtime.tensor(numpy.zeros(shape, dtype=env.out_dtype), dev)
     ex(A, B)
     numpy.testing.assert_equal(B.numpy(), A.numpy().astype(env.out_dtype))
 
@@ -97,9 +97,9 @@ def test_simple_vta_alu():
     mod = sch.mod
 
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
-    A = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    B = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    C = tvm.nd.array(numpy.zeros((1, 64, 1, 16), dtype="int8"), dev)
+    A = tvm.runtime.tensor((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
+    B = tvm.runtime.tensor((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
+    C = tvm.runtime.tensor(numpy.zeros((1, 64, 1, 16), dtype="int8"), dev)
     ex(A, B, C)
     numpy.testing.assert_equal(C.numpy(), A.numpy() + B.numpy())
 
@@ -167,9 +167,9 @@ def test_simple_vta_gemm():
     C_pack = C_orig.reshape(o, env.BATCH, m, env.BLOCK_OUT).transpose((0, 2, 1, 3))
 
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
-    A = tvm.nd.array(A_pack, dev)
-    B = tvm.nd.array(B_pack, dev)
-    C = tvm.nd.array(numpy.zeros((o, m, env.BATCH, env.BLOCK_OUT), dtype=env.out_dtype), dev)
+    A = tvm.runtime.tensor(A_pack, dev)
+    B = tvm.runtime.tensor(B_pack, dev)
+    C = tvm.runtime.tensor(numpy.zeros((o, m, env.BATCH, env.BLOCK_OUT), dtype=env.out_dtype), dev)
     ex(A, B, C)
     numpy.testing.assert_equal(C.numpy(), C_pack)
 
@@ -202,15 +202,14 @@ def test_blocked_vta_alu():
     coo, coi = sch.split(co, (2, 64//2))
     sch.reorder(boo, coo, boi, coi, bi, ci)
     D_block = sch.get_block("D")
-    bo_, co_, bi_, ci_ = sch.get_loops(D_block)
-    boo_, boi_ = sch.split(bo_, (1, 1//1))
-    coo_, coi_ = sch.split(co_, (2, 64//2))
-    sch.reorder(boo_, coo_, boi_, coi_, bi_, ci_)
     A_cache = sch.cache_read(C_block, 0, env.acc_scope)
     B_cache = sch.cache_read(C_block, 1, env.acc_scope)
     sch.compute_at(A_cache, coo, preserve_unit_loops=True)
     sch.compute_at(B_cache, coo, preserve_unit_loops=True)
-    sch.merge(coo, coo_)
+    # NOTE: splitting D like C and merging coo with D's loop with sch.merge
+    # gives the same loop nest, but merge is bugged when it leaves a single
+    # statement (it builds a SeqStmt of length 1, still in TVM v0.23).
+    sch.reverse_compute_at(D_block, coo, preserve_unit_loops=True)
     sch.set_scope(C_block, 0, env.acc_scope)
     sch.annotate(sch.get_loops(A_cache)[2], env.dma_copy, True)
     sch.annotate(sch.get_loops(B_cache)[2], env.dma_copy, True)
@@ -220,9 +219,9 @@ def test_blocked_vta_alu():
     mod = sch.mod
 
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
-    A = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    B = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    C = tvm.nd.array(numpy.zeros((1, 64, 1, 16), dtype="int8"), dev)
+    A = tvm.runtime.tensor((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
+    B = tvm.runtime.tensor((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
+    C = tvm.runtime.tensor(numpy.zeros((1, 64, 1, 16), dtype="int8"), dev)
     ex(A, B, C)
     numpy.testing.assert_equal(C.numpy(), A.numpy() + B.numpy())
 
@@ -333,9 +332,9 @@ def test_blocked_vta_gemm():
         blocked_out_chann, env.BLOCK_OUT, blocked_in_chann, env.BLOCK_IN
     ).transpose((0, 2, 1, 3))
 
-    data_nd = tvm.nd.array(data_packed, dev)
-    weight_nd = tvm.nd.array(weight_packed, dev)
-    res_nd = tvm.nd.array(numpy.zeros(output_shape).astype(res.dtype), dev)
+    data_nd = tvm.runtime.tensor(data_packed, dev)
+    weight_nd = tvm.runtime.tensor(weight_packed, dev)
+    res_nd = tvm.runtime.tensor(numpy.zeros(output_shape).astype(res.dtype), dev)
 
     ex(data_nd, weight_nd, res_nd)
 
@@ -521,9 +520,9 @@ def test_blocked_vta_conv2d():
         kernel_w,
     ).transpose((0, 2, 4, 5, 1, 3))
 
-    data_nd = tvm.nd.array(data_packed, dev)
-    kernel_nd = tvm.nd.array(kernel_packed, dev)
-    res_nd = tvm.nd.array(numpy.zeros(output_shape).astype(res.dtype), dev)
+    data_nd = tvm.runtime.tensor(data_packed, dev)
+    kernel_nd = tvm.runtime.tensor(kernel_packed, dev)
+    res_nd = tvm.runtime.tensor(numpy.zeros(output_shape).astype(res.dtype), dev)
 
     ex(data_nd, kernel_nd, res_nd)
 
@@ -578,9 +577,9 @@ def test_shift_bidirectional():
     mod = sch.mod
 
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
-    A = tvm.nd.array(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
-    B = tvm.nd.array(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
-    C = tvm.nd.array(numpy.zeros(shape, dtype="int8"), dev)
+    A = tvm.runtime.tensor(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
+    B = tvm.runtime.tensor(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
+    C = tvm.runtime.tensor(numpy.zeros(shape, dtype="int8"), dev)
     # FIXME: this should work with the argument reversed...
     ex(B, A, C)
     A_np = A.numpy()
@@ -674,21 +673,21 @@ def test_resnet18_layers():
         res_zeros = numpy.zeros(res_shape, dtype='int8')
         cpu_dev = tvm.device('cpu')
 
-        res_cpu = tvm.nd.array(res_zeros, cpu_dev)
+        res_cpu = tvm.runtime.tensor(res_zeros, cpu_dev)
         ex_cpu(
-            tvm.nd.array(data_np, cpu_dev),
-            tvm.nd.array(kernel_np, cpu_dev),
-            tvm.nd.array(bias_np, cpu_dev),
-            tvm.nd.array(scale_np, cpu_dev),
+            tvm.runtime.tensor(data_np, cpu_dev),
+            tvm.runtime.tensor(kernel_np, cpu_dev),
+            tvm.runtime.tensor(bias_np, cpu_dev),
+            tvm.runtime.tensor(scale_np, cpu_dev),
             res_cpu
         )
 
-        res_vta = tvm.nd.array(res_zeros, dev)
+        res_vta = tvm.runtime.tensor(res_zeros, dev)
         ex_vta(
-            tvm.nd.array(data_np, dev),
-            tvm.nd.array(kernel_np, dev),
-            tvm.nd.array(bias_np, dev),
-            tvm.nd.array(scale_np, dev),
+            tvm.runtime.tensor(data_np, dev),
+            tvm.runtime.tensor(kernel_np, dev),
+            tvm.runtime.tensor(bias_np, dev),
+            tvm.runtime.tensor(scale_np, dev),
             res_vta
         )
 
@@ -735,17 +734,17 @@ def test_broadcast():
     res_zeros = numpy.zeros(out_shape, dtype='int8')
     cpu_dev = tvm.device('cpu')
 
-    res_cpu = tvm.nd.array(res_zeros, cpu_dev)
+    res_cpu = tvm.runtime.tensor(res_zeros, cpu_dev)
     ex_cpu(
-        tvm.nd.array(data_np, cpu_dev),
-        tvm.nd.array(kernel_np, cpu_dev),
+        tvm.runtime.tensor(data_np, cpu_dev),
+        tvm.runtime.tensor(kernel_np, cpu_dev),
         res_cpu
     )
 
-    res_vta = tvm.nd.array(res_zeros, dev)
+    res_vta = tvm.runtime.tensor(res_zeros, dev)
     ex_vta(
-        tvm.nd.array(data_np, dev),
-        tvm.nd.array(kernel_np, dev),
+        tvm.runtime.tensor(data_np, dev),
+        tvm.runtime.tensor(kernel_np, dev),
         res_vta
     )
 
@@ -925,7 +924,7 @@ def test_trivial_end2end_compilation():
     vm = relax.VirtualMachine(ex, dev)
     # The nd.array needs to be given the dev argument probably because the
     # allocation needs to be performed in a CMA to be loaded with VTA's DMA.
-    a = tvm.nd.array(numpy.ones((1, 128 + 1, 1, 16), dtype='int32')*1024, dev)
+    a = tvm.runtime.tensor(numpy.ones((1, 128 + 1, 1, 16), dtype='int32')*1024, dev)
     res = vm['main'](a, a)
 
 def test_trivial_quantized_gemm():
@@ -1114,7 +1113,7 @@ def test_simple_requantize():
     q_mod = zero(vtar.relax.transform.LowerQNNOps()(q_mod))
     q_vm = relax.VirtualMachine(tvm.compile(q_mod), tvm.cpu())
 
-    inp_arr = tvm.nd.array(inp)
+    inp_arr = tvm.runtime.tensor(inp)
     res = vm["main"](inp_arr).numpy()
     q_res = q_vm["q_main"](inp_arr).numpy()
     q_res_iao = q_vm_iao["q_main"](inp_arr).numpy()
@@ -1237,7 +1236,7 @@ def test_simple_rescale():
     q_mod = zero(vtar.relax.transform.LowerQNNOps()(q_mod))
     q_vm = relax.VirtualMachine(tvm.compile(q_mod), tvm.cpu())
 
-    inp_arr = tvm.nd.array(inp)
+    inp_arr = tvm.runtime.tensor(inp)
     res = vm["main"](inp_arr, inp_arr, inp_arr).numpy()
     q_res = q_vm["q_main"](inp_arr, inp_arr, inp_arr).numpy()
     q_res_iao = q_vm_iao["q_main"](inp_arr, inp_arr, inp_arr).numpy()
@@ -1335,7 +1334,7 @@ def test_rescale():
     iao_vm = relax.VirtualMachine(tvm.compile(zero_pipeline(iao_mod)), tvm.cpu())
 
     for _ in range(10):
-        x = [tvm.nd.array(rng.random((1, 1, 10, 10)).astype("float32")) for _ in range(3)]
+        x = [tvm.runtime.tensor(rng.random((1, 1, 10, 10)).astype("float32")) for _ in range(3)]
         res = vm["main"](*x).numpy()
         q_err = numpy.abs(res - q_vm["q_main"](*x).numpy()).max()
         iao_err = numpy.abs(res - iao_vm["q_main"](*x).numpy()).max()
@@ -1432,7 +1431,7 @@ def my_instrument(func, func_symbol: str, before_run: bool, ret_value, *args) ->
         print(func_symbol)
     return relax.VMInstrumentReturnKind.NO_OP
 
-def test_onnx_import_simple_bottleneck():
+def test_onnx_import_simple_bottleneck(tmp_path):
     onnx_model = onnx.parser.parse_model(onnx_text_quantized_bottleneck)
     onnx.checker.check_model(onnx_model)
     mod = vtar.relax.frontend.onnx.from_onnx(onnx_model)
@@ -1451,9 +1450,9 @@ def test_onnx_import_simple_bottleneck():
         (topi.utils.get_const_tuple(relax.get_shape_of(param)), param.struct_info.dtype)
         for param in mod['main'].params
     ]
-    params = [tvm.nd.array((rng.random(shape)*10).astype(dtype), dev) for shape, dtype in params_spec]
+    params = [tvm.runtime.tensor((rng.random(shape)*10).astype(dtype), dev) for shape, dtype in params_spec]
     ex = relax.build(mod, target)
-    path = "build/bottleneck_int8.dll"
+    path = str(tmp_path / "bottleneck_int8.dll")
     ex.export_library(path)
     rt_mod = tvm.runtime.load_module(path)
     vm = relax.VirtualMachine(rt_mod, dev)
@@ -1550,89 +1549,6 @@ def test_can_prove_data_load_invariant_of_access_order():
     print(f"Proof of Contiguity: {is_contiguous}")
     print(f"Volume Accessed: {total_elements_accessed}")
     print(f"Buffer Size:     {total_buffer_size}")
-
-@pytest.mark.skipif("HAS_VTA" not in os.environ, reason="Pynq with VTA is not connected")
-def test_pynq_remote():
-    # FIXME: implement this properly
-    from tvm import rpc
-    from tvm.contrib import utils
-
-    n = tvm.runtime.convert(1024)
-    A = te.placeholder((n,), name="A")
-    B = te.compute((n,), lambda i: A[i] + 1.0, name="B")
-    mod = tvm.IRModule.from_expr(te.create_prim_func([A, B]).with_attr("global_symbol", "add_one"))
-
-    local_demo = False
-
-    if local_demo:
-        target = "llvm"
-    else:
-        # uname -i
-        target = "llvm -mtriple=aarch64-linux-gnueabihf"
-
-    func = tvm.compile(mod, target=target)
-    # save the lib at a local temp folder
-    temp = utils.tempdir()
-    path = temp.relpath("lib.tar")
-    func.export_library(path)
-
-    if local_demo:
-        remote = rpc.LocalSession()
-    else:
-        host = "192.168.137.48"
-        port = 9091
-        remote = rpc.connect(host, port)
-
-    import vtar
-    import os
-    import shutil
-
-    # set "PYTHONPATH=%CD%\..\submodules\tvm\vta\python"
-    # The bitsream should be inside "zcu104\0_0_1\1x16_i8w8a32_15_15_18_17.bit"
-    os.environ["VTA_CACHE_PATH"] = os.path.join(os.environ["installdir"], "Programs/bitstreams")
-    # The code expect the HOME environment variable to exists.
-    os.environ["HOME"] = "workaround"
-    shutil.copy("submodules/tvm-vta/config/zcu104_sample.json",
-            "submodules/tvm-vta/config/vta_config.json")
-    # vtar.reconfig_runtime(remote)
-    # vtar.program_fpga(remote, bitstream=None)
-
-    remote.upload(path)
-    func = remote.load_module("lib.tar")
-
-    dev = remote.cpu()
-    a = tvm.nd.array(numpy.random.uniform(size=1024).astype(A.dtype), dev)
-    b = tvm.nd.array(numpy.zeros(1024, dtype=A.dtype), dev)
-    # the function will run on the remote device
-    func(a, b)
-    numpy.testing.assert_equal(b.numpy(), a.numpy() + 1)
-
-    time_f = func.time_evaluator(func.entry_name, dev, number=10)
-    cost = time_f(a, b).mean
-    print("%g secs/op" % cost)
-
-@pytest.mark.skipif("HAS_VTA" not in os.environ, reason="Pynq with VTA is not connected")
-def test_vta_remote():
-    from tvm import rpc
-    # FIXME: implement this properly
-    os.environ["VTA_CACHE_PATH"] = os.path.join(os.environ["installdir"], "\\Programs\\bitstreams")
-
-    host = "192.168.137.48"
-    port = 9091
-    remote = rpc.connect(host, port)
-    # vtar.program_fpga(remote, bitstream=None)
-    # rng = numpy.random.default_rng(42)
-    dev = remote.ext_dev(0)
-    # A = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    A = tvm.nd.empty((1, 64, 1, 16), "int32", dev)
-    # B = tvm.nd.array((rng.uniform(size=(1, 64, 1, 16)) * 10).astype("int32"), dev)
-    B = tvm.nd.empty((1, 64, 1, 16), "int32", dev)
-    # C = tvm.nd.array(numpy.zeros((1, 64, 1, 16), dtype="int8"), dev)
-    C = tvm.nd.empty((1, 64, 1, 16), "int8", dev)
-
-    remote.upload("vta.tar")
-    func = remote.load_module("vta.tar")
-    func(A, B, C)
 
 if __name__ == '__main__':
     testing.main()

@@ -20,7 +20,7 @@ import tvm
 from tvm import te, tir, ir, arith
 from tvm.topi import utils
 from tvm.script import tir as T # TODO: remove
-from tvm.tir.transform import _ffi_api
+from . import coproc
 
 from typing import List, Tuple
 
@@ -465,7 +465,7 @@ def InjectDMAIntrin() -> tir.transform.PrimFuncPass:
         inject_dma_intin_transform, opt_level=0, name="tir.vta.InjectDMAIntrin"
     )
 
-def InjectDMAIntrin2():
+def InjectDMAIntrin2(inject_copy_intrin=coproc.InjectCopyIntrin):
     """Pass to inject DMA copy intrinsics.
 
     Returns
@@ -746,7 +746,7 @@ def InjectDMAIntrin2():
         else:
             raise RuntimeError("Do not support copy %s->%s" % (src.scope(), dst.scope()))
 
-    return _ffi_api.InjectCopyIntrin("dma_copy", _inject_copy)
+    return inject_copy_intrin("dma_copy", _inject_copy)
 
 def my_get_2d_pattern(
     sram_buf, dram_buf, dram_buf_indices, loop_indices, loop_extents
@@ -1335,11 +1335,9 @@ def InjectCoProcSync() -> tir.transform.PrimFuncPass:
         inject_coproc_sync, opt_level=0, name="tir.vta.InjectCoProcSync"
     )
 
-def LiftAttrScope(s: str):
-    return _ffi_api.LiftAttrScope(s)
-
-def CoProcSync():
-    return _ffi_api.CoProcSync()
+# Python ports of the C++ passes removed from upstream TVM.
+LiftAttrScope = coproc.LiftAttrScope
+CoProcSync = coproc.CoProcSync
 
 def lift_alloc_to_scope_begin(func: tir.PrimFunc, mod: ir.IRModule, ctx: ir.transform.PassContext) -> tir.PrimFunc:
     lift_stmt = [[]]

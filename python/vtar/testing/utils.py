@@ -18,7 +18,7 @@
 from __future__ import absolute_import as _abs
 
 import os
-from tvm import rpc, autotvm
+from tvm import rpc
 from ..environment import get_env
 from . import simulator
 
@@ -63,8 +63,9 @@ def run(run_func):
         pynq_port = os.environ.get("VTA_RPC_PORT", None)
         # Run device from fleet node if env variables are defined
         if tracker_host and tracker_port:
-            remote = autotvm.measure.request_remote(
-                env.TARGET, tracker_host, int(tracker_port), timeout=10000
+            # Same as the old autotvm.measure.request_remote.
+            remote = rpc.connect_tracker(tracker_host, int(tracker_port)).request(
+                env.TARGET, priority=1, session_timeout=10000
             )
             run_func(env, remote)
         else:

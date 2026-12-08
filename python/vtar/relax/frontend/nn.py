@@ -307,9 +307,9 @@ def main():
 	vmexec = tvm.compile(irmod, tvm.target.Target('llvm'))
 	vm = relax.VirtualMachine(vmexec, dev)
 	res = vm['forward'](
-		tvm.nd.array(numpy.empty((2,3,224,224)).astype('float32'), dev),
-		tvm.nd.array(numpy.empty((2,3,224,224)).astype('float32'), dev), # wtf??? '.io'
-		*[tvm.nd.array(numpy.empty(tens.shape).astype('float32'), dev) for _, tens in params_spec]
+		tvm.runtime.tensor(numpy.empty((2,3,224,224)).astype('float32'), dev),
+		tvm.runtime.tensor(numpy.empty((2,3,224,224)).astype('float32'), dev), # wtf??? '.io'
+		*[tvm.runtime.tensor(numpy.empty(tens.shape).astype('float32'), dev) for _, tens in params_spec]
 	)
 
 if __name__ == '__main__':

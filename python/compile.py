@@ -42,7 +42,7 @@ if False:
 	relax.get_pipeline('zero')(mod).show()
 	vm = relax.VirtualMachine(ex, tvm.cpu())
 
-	x = tvm.nd.array(numpy.ones((400, 600, 3), dtype="uint8"))
+	x = tvm.runtime.tensor(numpy.ones((400, 600, 3), dtype="uint8"))
 	y = vm["preprocessings"](x)
 
 # shutil.copy("submodules/tvm-vta/config/zcu104_sample.json",

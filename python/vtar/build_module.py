@@ -46,11 +46,11 @@ tvm.ir.register_op_attr("tir.vta.coproc_write_barrier", "TCallEffectKind", tvm.t
 tvm.ir.register_op_attr("tir.vta.coproc_write_barrier", "TScriptPrinterName", "tir.vta.coproc_write_barrier")
 
 # The memory information for the compiler
-@tvm.register_func("tvm.info.mem.%s" % Environment.inp_scope)
+@tvm.register_global_func("tvm.info.mem.%s" % Environment.inp_scope)
 def mem_info_inp_buffer():
     spec = get_env()
     return tvm.ir.make_node(
-        "MemoryInfo",
+        "target.MemoryInfo",
         unit_bits=spec.INP_ELEM_BITS,
         max_simd_bits=spec.INP_ELEM_BITS,
         max_num_bits=spec.INP_BUFF_SIZE * 8,
@@ -58,11 +58,11 @@ def mem_info_inp_buffer():
     )
 
 
-@tvm.register_func("tvm.info.mem.%s" % Environment.wgt_scope)
+@tvm.register_global_func("tvm.info.mem.%s" % Environment.wgt_scope)
 def mem_info_wgt_buffer():
     spec = get_env()
     return tvm.ir.make_node(
-        "MemoryInfo",
+        "target.MemoryInfo",
         unit_bits=spec.WGT_ELEM_BITS,
         max_simd_bits=spec.WGT_ELEM_BITS,
         max_num_bits=spec.WGT_BUFF_SIZE * 8,
@@ -70,11 +70,11 @@ def mem_info_wgt_buffer():
     )
 
 
-@tvm.register_func("tvm.info.mem.%s" % Environment.acc_scope)
+@tvm.register_global_func("tvm.info.mem.%s" % Environment.acc_scope)
 def mem_info_acc_buffer():
     spec = get_env()
     return tvm.ir.make_node(
-        "MemoryInfo",
+        "target.MemoryInfo",
         unit_bits=spec.ACC_ELEM_BITS,
         max_simd_bits=spec.ACC_ELEM_BITS,
         max_num_bits=spec.ACC_BUFF_SIZE * 8,

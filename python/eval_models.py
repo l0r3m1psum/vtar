@@ -78,7 +78,7 @@ def main() -> None:
                 input_name = model.get_inputs()[0].name
                 outputs = model.run(None, {input_name: images_np})[0]
             elif isinstance(model, tvm.relax.VirtualMachine):
-                outputs = model["main"](tvm.nd.array(images_np, tvm_dev)).numpy()
+                outputs = model["main"](tvm.runtime.tensor(images_np, tvm_dev)).numpy()
             else:
                 assert False
 
