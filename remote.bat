@@ -5,8 +5,8 @@ REM   remote.bat prepare  copies the sources needed on the board (and CMake if
 REM                       it is missing), builds there the TVM runtime, the
 REM                       C++ RPC server and the VTA runtime (build_runtime.sh),
 REM                       restarts the RPC server and then runs the tests.
-REM   remote.bat test     only runs the tests (ResNet-18 on the board, then
-REM                       the simulator tests on the host).
+REM   remote.bat test     only runs the tests (ResNet-18 and YOLOv3 on the
+REM                       board, then the simulator tests on the host).
 REM
 REM We expect setup_env.bat to have been called. The board must be reachable
 REM with ssh without a password (key installed) and sudo must not ask for one.
@@ -80,6 +80,7 @@ echo RPC server started on %BOARD_HOST% (log in /tmp/rpc.log on the board).
 :test
 set "board_args=--host %BOARD_HOST% --user %BOARD_USER% --board-dir %BOARD_DIR%"
 python python\run_vta_board.py %board_args% model -m resnet18_int8_per_channel -d build\dataset\imagenette2\train -n 64 --v-threads 2 || goto :exit
+python python\run_vta_board.py %board_args% yolo -m yolov3_int8q --v-threads 2 build\images\dog.jpg build\images\horses.jpg build\images\person.jpg || goto :exit
 python -m pytest -q -p no:cacheprovider python\test_vta_compiler.py || goto :exit
 
 popd

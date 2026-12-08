@@ -419,6 +419,10 @@ class Conv2DPrime(VTAScheduleRule):
         tunable: bool,
     ) -> Union[None, tir.Schedule, List[tir.Schedule]]:
         env = vtar.get_env()
+        # Functions that are not made of blocks (e.g. NonMaxSuppression, written
+        # with the IR builder) are not for VTA.
+        if not (isinstance(func.body, tir.BlockRealize) and func.body.block.name_hint == "root"):
+            return None
         sch = tir.Schedule(func)
 
         root_rv = dl.analysis.get_root_block(sch)

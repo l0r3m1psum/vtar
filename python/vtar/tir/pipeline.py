@@ -52,10 +52,19 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         tvm.tir.transform.MakePackedAPI(),
     ])
 
+@tvm.tir.transform.prim_func_pass(opt_level=0, name="vtar.ForceNarrowIndexToInt32")
+def _force_narrow_index_to_int32(func, mod, ctx):
+    """ForceNarrowIndexToInt32 except for the functions with int64 buffers
+    (that it refuses), e.g. the int64 indices of NonMaxSuppression (CPU only)."""
+    if any(buf.dtype == "int64" for buf in func.buffer_map.values()):
+        return func
+    narrowed = tvm.tir.transform.ForceNarrowIndexToInt32()(tvm.IRModule({"main": func}))
+    return narrowed["main"]
+
 def get_actual_pipeline(v_threads: int = 1):
     """v_threads > 1 enables virtual threading for latency hiding."""
     return tvm.transform.Sequential([
-        tvm.tir.transform.ForceNarrowIndexToInt32(),
+        _force_narrow_index_to_int32,
         tvm.dlight.ApplyDefaultSchedule(
             dlight.Conv2DPrime(v_threads),
         ),

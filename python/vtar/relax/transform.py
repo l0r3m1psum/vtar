@@ -47,6 +47,9 @@ def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 			return remap.get(expr, expr)
 		if isinstance(expr, relax.Tuple):
 			return relax.Tuple([sub(f) for f in expr.fields])
+		if isinstance(expr, relax.TupleGetItem):
+			# e.g. the outputs of NonMaxSuppression (a tuple)
+			return relax.TupleGetItem(sub(expr.tuple_value), expr.index)
 		return expr
 
 	def unpad(expr):
@@ -139,6 +142,70 @@ def _pad_in_packed_layout(mod: tvm.IRModule) -> tvm.IRModule:
 			mod.update_func(g_var, relax.dpl.rewrite_call(pack, rewriter, func))
 	return mod
 
+_INDEX_BINOPS = {
+	tir.Add: numpy.add,
+	tir.Sub: numpy.subtract,
+	tir.Mul: numpy.multiply,
+	tir.FloorDiv: numpy.floor_divide,
+	tir.FloorMod: numpy.mod,
+}
+
+def _eval_index(expr: tir.PrimExpr, env: Dict) -> numpy.ndarray:
+	"""Evaluates an index expression of an IndexMap on numpy arrays of
+	indices, raises ValueError on what it does not know."""
+	if isinstance(expr, tir.Var):
+		return env[expr]
+	if isinstance(expr, tir.IntImm):
+		return numpy.int64(expr.value)
+	op = _INDEX_BINOPS.get(type(expr))
+	if op is None:
+		raise ValueError("unsupported index expression %s" % type(expr).__name__)
+	return op(_eval_index(expr.a, env), _eval_index(expr.b, env))
+
+def _layout_transform_numpy(data: numpy.ndarray, attrs) -> numpy.ndarray:
+	"""relax.layout_transform of a constant, scattering every element to the
+	position given by the index map (padding gets pad_value, or 0)."""
+	if attrs.axis_separators or attrs.input_axis_separators:
+		raise ValueError("axis separators are not supported")
+	index_map = attrs.index_map
+	dst_shape = [int(s) for s in index_map.map_shape(list(data.shape))]
+	src = numpy.indices(data.shape, dtype=numpy.int64)
+	env = dict(zip(index_map.initial_indices, src))
+	dst = tuple(numpy.broadcast_to(_eval_index(e, env), data.shape) for e in index_map.final_indices)
+	pad_value = attrs.pad_value.value.value if attrs.pad_value is not None else 0
+	res = numpy.full(dst_shape, pad_value, dtype=data.dtype)
+	res[dst] = data
+	return res
+
+@relax.expr_functor.mutator
+class _ConstantLayoutTransformFolder(relax.PyExprMutator):
+	def visit_call_(self, call):
+		call = super().visit_call_(call)
+		if not (isinstance(call.op, ir.Op) and call.op.name == "relax.layout_transform"):
+			return call
+		data = call.args[0]
+		if isinstance(data, relax.Var):
+			data = self.lookup_binding(data)
+		if not isinstance(data, relax.Constant):
+			return call
+		try:
+			return relax.const(_layout_transform_numpy(data.data.numpy(), call.attrs))
+		except ValueError:
+			return call
+
+def _fold_constant_layout_transforms(mod: tvm.IRModule) -> tvm.IRModule:
+	"""Folds the layout_transform of the constants (the packing of the weights,
+	biases and scales) with numpy.
+
+	relax.transform.FoldConstant would do it, but it compiles a kernel with
+	LLVM for every distinct shape (~300 for YOLOv3, ~7 s each with the Debug
+	build of TVM and LLVM) just to run it once."""
+	folder = _ConstantLayoutTransformFolder(mod)
+	for g_var, func in mod.functions_items():
+		if isinstance(func, relax.Function):
+			folder.builder_.update_func(g_var, folder.visit_expr(func))
+	return folder.builder_.get()
+
 @ir.transform.module_pass(opt_level=0)
 class GraphPack:
 	"""Packs the VTA convolutions (and the operators around them) in the
@@ -174,6 +241,7 @@ class GraphPack:
 			"relax.nn.conv2d": ["NCHW1n%dc" % c, "OIHW%do%di" % (c, c)],
 		})(mod)
 		mod = _pad_in_packed_layout(mod)
+		mod = _fold_constant_layout_transforms(mod)
 		return relax.transform.DeadCodeElimination()(mod)
 
 ################################################################################
@@ -186,19 +254,26 @@ class UnnecessaryDequantizeQuantizeWrappingRemover(relax.PyExprMutator):
 		super().__init__(mod)
 		# TODO: make this more general
 
-	def visit_call_(self, call):
+	def _bound_op_call(self, expr):
+		"""The call to an operator bound to the variable expr, else None.
 
-		try:
-			prev = self.lookup_binding(call.args[0]) or call
-			prev_prev = self.lookup_binding(prev.args[0]) or call
-		# except tvm.error.TVMError as e:
-		# FIXME: this catch all is terrible.
-		except:
-			prev = call
-			prev_prev = call
+		NOTE: never let TVM raise here (e.g. lookup_binding of a Constant):
+		every TVM error symbolizes a backtrace, ~0.9 s each with the Debug
+		build on Windows, and this is called for every call in the model."""
+		if isinstance(expr, relax.Var):
+			value = self.lookup_binding(expr)
+			if isinstance(value, relax.Call) and isinstance(value.op, ir.Op) and value.args:
+				return value
+		return None
+
+	def visit_call_(self, call):
+		prev = self._bound_op_call(call.args[0]) if call.args else None
+		prev_prev = self._bound_op_call(prev.args[0]) if prev is not None else None
 
 		wrapper_in_dequant_quant = (
-			call.op.name == 'relax.quantize'
+			isinstance(call.op, ir.Op)
+			and call.op.name == 'relax.quantize'
+			and prev_prev is not None
 			and prev_prev.op.name == 'relax.dequantize'
 			and call.args[1].data.numpy() == prev_prev.args[1].data.numpy() # same scale
 			and call.args[2].data.numpy() == prev_prev.args[2].data.numpy() # same zero_point

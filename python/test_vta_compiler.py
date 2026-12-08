@@ -1342,6 +1342,23 @@ def test_rescale():
         assert iao_err < q_err + 2 * s5.data.numpy(), (q_err, iao_err)
 
 
+def test_graphpack_tuple_get_item():
+    # The outputs of NonMaxSuppression (the end of YOLOv3) are a tuple, the
+    # TupleGetItem that reads it must be remapped like any other variable use.
+    bb = relax.BlockBuilder()
+    boxes = relax.Var("boxes", relax.TensorStructInfo((1, 100, 4), "float32"))
+    scores = relax.Var("scores", relax.TensorStructInfo((1, 3, 100), "float32"))
+    with bb.function("main", [boxes, scores]):
+        with bb.dataflow():
+            nms = bb.normalize(relax.op.vision.all_class_non_max_suppression(boxes, scores,
+                relax.const(5, "int64"), relax.const(0.5, "float32"), relax.const(0.1, "float32"), "onnx"))
+            sel = bb.emit(relax.TupleGetItem(nms, 0))
+            out = bb.emit_output(sel)
+        bb.emit_func_output(out)
+    mod = vtar.relax.transform.GraphPack()(bb.get())
+    assert relax.analysis.well_formed(mod)
+
+
 # ONNX tests ###################################################################
 
 onnx_text_quantized_bottleneck = """\

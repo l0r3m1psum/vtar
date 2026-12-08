@@ -248,7 +248,10 @@ class Environment(object):
         if self.TARGET in ["pynq", "de10nano"]:
             return "llvm -mtriple=armv7-none-linux-gnueabihf"
         if self.TARGET in ("ultra96", "zcu104"):
-            return "llvm -mtriple=aarch64-linux-gnu"
+            # Both are Zynq UltraScale+ (Cortex-A53). Without -mcpu LLVM 20
+            # generates ~6% slower code than LLVM 16 for YOLOv3 (in the float
+            # 1x1 convolutions that run on the CPU).
+            return "llvm -mtriple=aarch64-linux-gnu -mcpu=cortex-a53"
         if self.TARGET in ["sim", "tsim", "intelfocl"]:
             return "llvm"
         raise ValueError("Unknown target %s" % self.TARGET)

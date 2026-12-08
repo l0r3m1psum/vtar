@@ -373,18 +373,6 @@ class QLinearLeakyRelu(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		)
 		return requantize(relax.const(1.0), res, convert_zero_point_for_relax(y_z))
 
-class Resize(relax.frontend.onnx.onnx_frontend.Resize):
-	@classmethod
-	def _impl_v18(cls, bb, inputs, attr, params):
-		# The ROI is only used by coordinate_transformation_mode
-		# tf_crop_and_resize and the TVM converter fails when it is a constant
-		# (YOLOv3 from the ONNX model zoo has an empty constant ROI).
-		mode = attr.get("coordinate_transformation_mode", b"half_pixel")
-		if mode != b"tf_crop_and_resize" and len(inputs) > 1:
-			inputs = relax.frontend.onnx.onnx_frontend.onnx_input(inputs)
-			inputs[1] = None
-		return super()._impl_v18(bb, inputs, attr, params)
-
 # com.microsoft.QLinearReduceMean
 # com.microsoft.QLinearSigmoid
 # com.microsoft.QLinearSoftmax
@@ -402,7 +390,6 @@ convert_map = {
 	"QLinearConcat": QLinearConcat,
 	"QLinearLeakyRelu": QLinearLeakyRelu,
 	"QLinearMul": QLinearMul,
-	"Resize": Resize,
 }
 
 def from_onnx(
