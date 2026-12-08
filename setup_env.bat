@@ -43,12 +43,6 @@ set "PYTHONUSERBASE=%installdir%\AppData\Roaming\Python"
 REM Needed by vtar.Environment
 REM The bitsream should be inside "zcu104\0_0_1\1x16_i8w8a32_15_15_18_17.bit"
 set "VTA_HW_PATH=%cd%\submodules\tvm-vta"
-REM Needed by vtar.bitstream.get_bitstream_path
-set "VTA_CACHE_PATH=%installdir%\Programs\bitstreams"
-set "HOME=workaround_for_get_bitstream_path"
-REM Because tvm.contrib.get_cc does not add .exe at the end of the path
-set CXX=clang++
-set CC=clang
 REM tvm.contrib.cc passes --target=%TVM_WIN_TARGET% (default x86_64, not an
 REM MSVC triple) to clang when it links the modules on Windows.
 set "TVM_WIN_TARGET=x86_64-pc-windows-msvc"

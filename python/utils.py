@@ -4,22 +4,8 @@ import os
 
 import torch
 import torchvision
-import safetensors
 
 logger = logging.getLogger(__name__)
-
-def save_parameters(mod: ir.IRModule, params, path: str) -> None:
-	params_name_without_input = mod['main'].params[1:]
-	params_dict = {
-		str(k): {
-			"dtype": v.numpy().dtype.name,
-			"shape": v.numpy().shape,
-			"data": safetensors.numpy._tobytes(v.numpy())
-		}
-		for k, v in zip(params_name_without_input, params['main'])
-	}
-	order_metadata = {str(key): str(value) for value, key in enumerate(params_name_without_input)}
-	safetensors.serialize_file(params_dict, path, metadata=order_metadata)
 
 # COCO's dataset format for 'labels'
 class Target(typing.TypedDict):
