@@ -26,8 +26,22 @@ def customize_legalize_conv2d(bb: relax.BlockBuilder, call: relax.Call) -> relax
 	kernel_layout = call.attrs.kernel_layout
 	# For conv2d_NCHWnc
 	out_layout = call.attrs.out_layout
+	groups = int(call.attrs.groups)
 
-	if layout == "NCHW":
+	if groups != 1:
+		# Grouped and depthwise convolutions (VTA does not run them). GraphPack
+		# packs them like the others (e.g. CaffeNet), they are unpacked to
+		# NCHW for the computation.
+		def group_conv2d(data, kernel):
+			if layout != "NCHW":
+				data = topi.layout_transform(data, layout, "NCHW")
+			if kernel_layout != "OIHW":
+				kernel = topi.layout_transform(kernel, kernel_layout, "OIHW")
+			res = topi.nn.group_conv2d_nchw(data, kernel, strides, padding, dilation, groups, out_dtype)
+			out = out_layout if out_layout else layout
+			return res if out == "NCHW" else topi.layout_transform(res, "NCHW", out)
+		res = bb.call_te(group_conv2d, data, kernel, primfunc_name_hint="group_conv2d")
+	elif layout == "NCHW":
 		res = bb.call_te(
 			topi.nn.conv2d,
 			data, kernel, strides, padding, dilation, layout,
@@ -84,6 +98,62 @@ def customize_legalize_avg_pool2d(bb: relax.BlockBuilder, call: relax.Call) -> r
 
 	return res
 
+def customize_legalize_quantize(bb: relax.BlockBuilder, call: relax.Call) -> relax.Expr:
+	"""Like relax.transform.legalize_ops.qdq._quantize but rounding the halves
+	to even like ONNX QuantizeLinear (te.round rounds them away from zero) and
+	with the zero point converted to float32 (it is float16 for uint8, see
+	frontend.onnx.qdq_zero_point)."""
+	from tvm import te
+	from tvm.relax.transform.legalize_ops.qdq import (
+		_try_convert_to_scalar_const, is_const_scalar, clip_cast,
+	)
+	axis = call.attrs.axis
+	out_dtype = call.attrs.out_dtype
+
+	def te_quantize(data, scale, zp):
+		def quantize_compute(*indices):
+			scale_value = scale if is_const_scalar(scale) else scale[indices[axis]]
+			zp_value = zp if is_const_scalar(zp) else zp[indices[axis]]
+			scaled = data[indices] / scale_value
+			round_val = (tir.nearbyint(scaled) if "int" in out_dtype else scaled) + zp_value.astype(scaled.dtype)
+			return clip_cast(round_val, out_dtype)
+		return te.compute(data.shape, quantize_compute, name="quantized")
+
+	return bb.call_te(
+		te_quantize,
+		call.args[0],
+		_try_convert_to_scalar_const(call.args[1]),
+		_try_convert_to_scalar_const(call.args[2]),
+		primfunc_name_hint="quantize",
+	)
+
+def customize_legalize_dequantize(bb: relax.BlockBuilder, call: relax.Call) -> relax.Expr:
+	"""Like relax.transform.legalize_ops.qdq._dequantize (float32 output only)
+	but with the zero point converted to the type of the computation (it is
+	float16 for uint8, see frontend.onnx.qdq_zero_point)."""
+	from tvm import te
+	from tvm.relax.transform.legalize_ops.qdq import _try_convert_to_scalar_const, is_const_scalar
+	axis = call.attrs.axis
+	if call.attrs.out_dtype != "float32":
+		raise NotImplementedError(f"dequantize to {call.attrs.out_dtype} is not supported.")
+
+	def te_dequantize(data, scale, zp):
+		def dequantize_compute(*indices):
+			scale_value = scale if is_const_scalar(scale) else scale[indices[axis]]
+			zp_value = zp if is_const_scalar(zp) else zp[indices[axis]]
+			dtype = "float32" if "float" in data.dtype else "int32"
+			sub = data[indices].astype(dtype) - zp_value.astype(dtype)
+			return sub.astype("float32") * scale_value.astype("float32")
+		return te.compute(data.shape, dequantize_compute, name="dequantized")
+
+	return bb.call_te(
+		te_dequantize,
+		call.args[0],
+		_try_convert_to_scalar_const(call.args[1]),
+		_try_convert_to_scalar_const(call.args[2]),
+		primfunc_name_hint="dequantize",
+	)
+
 def customize_legalize_bidi_shift(bb: relax.BlockBuilder, call: relax.Call) -> relax.Expr:
 	res = bb.call_te(vtar.topi.bidi_shift, *call.args)
 	return res
@@ -101,6 +171,8 @@ def vtar_zero_pipeline():
 						"relax.nn.conv2d": vtar.relax.pipeline.customize_legalize_conv2d,
 						"relax.nn.avg_pool2d": vtar.relax.pipeline.customize_legalize_avg_pool2d,
 						"relax.bidi_shift": customize_legalize_bidi_shift,
+						"relax.quantize": customize_legalize_quantize,
+						"relax.dequantize": customize_legalize_dequantize,
 					}, enable_warning=True
 				),
 				relax.transform.AnnotateTIROpPattern(),
@@ -112,6 +184,41 @@ def vtar_zero_pipeline():
 		mod = seq(mod)
 		return mod
 	return _pipeline
+
+def vtar_qnn_pipeline(rescale: bool = False) -> tvm.transform.Pass:
+	"""From the imported model (with qnn operators) to the input of
+	vtar_actual_pipeline: integer-arithmetic-only lowering and packing for
+	VTA."""
+	return tvm.transform.Sequential([
+		# Frontend: remove Q(DQ) artifacts and lower the QNN ops to
+		# integer-arithmetic-only.
+		vtar.relax.transform.RewriteQDQPatterns(),
+		# Re-scale makes the multipliers of the additions powers of two (by
+		# changing the scales of the convolutions around them), it must come
+		# before ReQuantize. The additions are then lowered with shifts
+		# instead of float multiplications (by LowerQNNOps otherwise).
+		*([vtar.relax.transform.ReScale()] if rescale else []),
+		# VTA only supports int8.
+		vtar.relax.transform.QNNUint8ToInt8(),
+		vtar.relax.transform.ReQuantize(),
+		vtar.relax.transform.LowerQNNOps(),
+		# Fast, before the upstream one (which compiles a kernel per fold).
+		vtar.relax.transform.FoldConstantNumpy(),
+		vtar.relax.transform.FoldConstant(),
+		# Remove the DQ -> relu/max_pool/reshape -> Q wrappers (with the same
+		# scales) left by the exporter, twice since removing a wrapper can
+		# expose the next one (e.g. relu followed by max_pool).
+		vtar.relax.transform.RemoveUnnecessaryDequantizeQuantizeWrapping(),
+		vtar.relax.transform.RemoveUnnecessaryDequantizeQuantizeWrapping(),
+		# Backend preparation.
+		vtar.relax.transform.SimplifyRing(),
+		vtar.relax.transform.FoldConstant(),
+		vtar.relax.transform.GraphPack(),
+		vtar.relax.transform.FoldConstant(),
+		vtar.relax.transform.AddChainSimplify(),
+		relax.transform.CanonicalizeBindings(),
+		vtar.relax.transform.RemoveRelu(),
+	])
 
 def vtar_actual_pipeline():
 	@tvm.transform.module_pass(opt_level=0)
@@ -134,6 +241,8 @@ def vtar_actual_pipeline():
 					"relax.nn.conv2d": vtar.relax.pipeline.customize_legalize_conv2d,
 					"relax.nn.avg_pool2d": vtar.relax.pipeline.customize_legalize_avg_pool2d,
 					"relax.bidi_shift": customize_legalize_bidi_shift,
+					"relax.quantize": customize_legalize_quantize,
+					"relax.dequantize": customize_legalize_dequantize,
 				}, enable_warning=True
 			),
 			relax.transform.FuseTIR(),

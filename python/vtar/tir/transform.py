@@ -1153,6 +1153,13 @@ def do_inject_alu_intin_transform(stmt: tir.Stmt) -> tir.Stmt | None:
         # where everything has been unified one big B buffer. Indices are sill
         # used to distinguish between where the different buffers are now stored
         # in the big unified one.
+        # The lowering expects the TIR to have the form
+        #   B[dst] = B[dst] op B[src]
+        #   B[dst] = B[dst] op imm
+        # since the ALU computes dst = dst op src. When dst (or the immediate)
+        # is on the other side of op the code below swaps the operands, which
+        # is only correct for the commutative operations: for the shift (SHR)
+        # it raises an error instead.
         if isinstance(rhs, tvm.tir.IntImm):
             if not lhs.buffer.data.same_as(dst_var):
                 raise ValueError("All operations mus be done inplace from the VTA SRAM")
@@ -1162,6 +1169,9 @@ def do_inject_alu_intin_transform(stmt: tir.Stmt) -> tir.Stmt | None:
         if isinstance(lhs, tvm.tir.IntImm):
             if not rhs.buffer.data.same_as(dst_var):
                 raise ValueError("All operations mus be done inplace from the VTA SRAM")
+            if alu_opcode == env.dev.ALU_OPCODE_SHR:
+                raise ValueError("The shift amount is the tensor and the "
+                    "immediate is shifted, the ALU only shifts the tensor: %s" % stmt)
             src_coeff = tvm.arith.detect_linear_equation(rhs.indices[0], indices)
             use_imm = True
             imm_val = lhs
@@ -1186,6 +1196,9 @@ def do_inject_alu_intin_transform(stmt: tir.Stmt) -> tir.Stmt | None:
             if lhs_equal:
                 src_coeff = src_rhs_coeff
             else:
+                if alu_opcode == env.dev.ALU_OPCODE_SHR:
+                    raise ValueError("The shift is computed in place of its "
+                        "amount, the ALU would shift the amount: %s" % stmt)
                 src_coeff = src_lhs_coeff
 
         # Ensure that we have the proper tensor dimensions in the
@@ -1777,6 +1790,34 @@ def FixSelectCondition(func, mod, ctx):
     )
 
     return func.with_body(new_body)
+
+
+@tvm.tir.transform.prim_func_pass(opt_level=0)
+def SimplifyBidiShift(func: tir.PrimFunc, mod, ctx) -> tir.PrimFunc:
+    """Rewrites the bidirectional shift of the accumulator (vtar.topi.bidi_shift)
+    Select(0 <= s, shift_right(x, s), shift_left(x, s * -1)) to
+    shift_right(x, s), which is what the VTA SHR does (negative amounts shift
+    left), see get_alu_op. It must run before StorageRewrite: the condition
+    reads s before x, so when the two buffers have the same size (a one pixel
+    output tile) StorageRewrite computes the result in place in the buffer of
+    s and the ALU would do s >> x instead of x >> s."""
+    env = get_env()
+
+    def postorder(stmt):
+        if not isinstance(stmt, tir.BufferStore) or stmt.buffer.scope() != env.acc_scope:
+            return None
+        value = stmt.value
+        if not (isinstance(value, tir.Select) and isinstance(value.condition, tir.LE)
+                and isinstance(value.true_value, tir.Call) and value.true_value.op.name == "tir.shift_right"
+                and isinstance(value.false_value, tir.Call) and value.false_value.op.name == "tir.shift_left"):
+            return None
+        x, s = value.true_value.args
+        cond = value.condition
+        if not (isinstance(cond.a, tir.IntImm) and cond.a.value == 0
+                and ir.structural_equal(cond.b, s) and ir.structural_equal(value.false_value.args[0], x)):
+            return None
+        return tir.BufferStore(stmt.buffer, value.true_value, stmt.indices, stmt.predicate)
+    return func.with_body(tir.stmt_functor.ir_transform(func.body, None, postorder, ["tir.BufferStore"]))
 
 
 @tvm.tir.transform.prim_func_pass(opt_level=0)

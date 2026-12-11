@@ -530,7 +530,13 @@ class Conv2DPrime(VTAScheduleRule):
 
         conv2d_init_rv = sch.decompose_reduction(conv2d_rv, ic_out)
         sch.compute_at(data_cache_rv, ic_out, preserve_unit_loops=False)
-        sch.annotate(sch.get_loops(data_cache_rv)[-3], env.dma_copy, 0)
+        # The copy is the loops of the cache below ic_out: usually 3 (H, W and
+        # the channel block) but the unit ones are removed, e.g. a tile one row
+        # high (a 19x19 1x1 convolution in SSD) leaves 2 and [-3] would be
+        # ic_out itself.
+        data_loops = sch.get_loops(data_cache_rv)
+        ic_out_pos = [sch.get(l).same_as(sch.get(ic_out)) for l in data_loops].index(True)
+        sch.annotate(data_loops[ic_out_pos + 1], env.dma_copy, 0)
         sch.compute_at(kernel_cache_rv, ic_out, preserve_unit_loops=True)
         sch.annotate(sch.get_loops(kernel_cache_rv)[-5], env.dma_copy, 0)
 

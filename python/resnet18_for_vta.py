@@ -82,6 +82,11 @@ import vtar.relax.frontend.onnx
 # This could be good for live real-time demo on face detection
 # https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar_int8.onnx
 
+# ImageNet
+# https://academictorrents.com/details/5d6d0df7ed81efd49ca99ea4737e0ae5e3a5f2e5
+# https://github.com/jiweibo/ImageNet/blob/master/valprep.sh
+# https://academictorrents.com/details/a306397ccf9c2ead27155983c254227c0fd938e2
+
 def main():
 
     # https://stackoverflow.com/q/58151507

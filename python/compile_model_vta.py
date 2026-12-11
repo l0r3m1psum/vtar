@@ -58,34 +58,7 @@ def main() -> None:
     if "N" in symbolic:
         mod = relax.transform.BindSymbolicVars({"N": 1})(mod)
 
-    seq = tvm.transform.Sequential([
-        # Frontend: remove Q(DQ) artifacts and lower the QNN ops to
-        # integer-arithmetic-only (same as compile_model.py -f requantize).
-        vtar.relax.transform.RewriteQDQPatterns(),
-        # Re-scale makes the multipliers of the additions powers of two (by
-        # changing the scales of the convolutions around them), it must come
-        # before ReQuantize. The additions are then lowered with shifts
-        # instead of float multiplications (by LowerQNNOps otherwise).
-        *([vtar.relax.transform.ReScale()] if args.rescale else []),
-        vtar.relax.transform.ReQuantize(),
-        vtar.relax.transform.LowerQNNOps(),
-        relax.transform.FoldConstant(),
-        # Remove the DQ -> relu/max_pool/reshape -> Q wrappers (with the same
-        # scales) left by the exporter, twice since removing a wrapper can
-        # expose the next one (e.g. relu followed by max_pool).
-        vtar.relax.transform.RemoveUnnecessaryDequantizeQuantizeWrapping(),
-        vtar.relax.transform.RemoveUnnecessaryDequantizeQuantizeWrapping(),
-        # Backend preparation (from compile.py).
-        vtar.relax.transform.SimplifyRing(),
-        relax.transform.FoldConstant(),
-        vtar.relax.transform.GraphPack(),
-        relax.transform.FoldConstant(),
-        vtar.relax.transform.AddChainSimplify(),
-        relax.transform.CanonicalizeBindings(),
-        vtar.relax.transform.RemoveRelu(),
-    ])
-
-    mod = seq(mod)
+    mod = vtar.relax.pipeline.vtar_qnn_pipeline(args.rescale)(mod)
     if args.dump:
         pathlib.Path(str(args.dump) + ".pre.py").write_text(mod.script())
     mod = vtar.relax.vtar_actual_pipeline()(mod)

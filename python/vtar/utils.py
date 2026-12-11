@@ -84,7 +84,8 @@ def re_quantize(
     z_w = numpy.asarray(z_w)
     z_w = z_w.reshape(w_axis_shape) if z_w.ndim == 1 else z_w
     q_star_w = mm_w * (q_w - z_w) + z_w
-    q_star_b = mm * q_b
+    # No bias (empty) stays empty, also with per-channel scales (DenseNet).
+    q_star_b = mm * q_b if q_b.size else q_b
 
     int8, int32 = numpy.int8, numpy.int32
     ii8, ii32 = numpy.iinfo(int8), numpy.iinfo(int32)

@@ -1,4 +1,4 @@
-from tvm import ir, topi, relax
+from tvm import ir, tir, topi, relax
 from tvm.script import relax as R
 import tvm.relax.frontend.onnx
 from tvm.relax.frontend.onnx.onnx_frontend import get_constant
@@ -21,18 +21,24 @@ from ..transform import requantize, const_astype
 # TODO: what is the difference between using get_constant(inputs[n], params) and
 # just inputs[n]?
 
-def convert_zero_point_for_relax(zero_point: relax.Constant) -> relax.Constant:
-	"""Input and output type are relax.Constant because quantize and dequantize
-	only support immediate values for scale and zero point."""
-	zero_point_dtype = zero_point.struct_info.dtype
-	if zero_point_dtype != "int8":
-		if not ((0 <= zero_point.data.numpy()) & (zero_point.data.numpy() < 128)).all():
-			warnings.warn("Relax only supports signed integers types for "
-				"zero points. The values of this particular zero_point "
-				"cannot be safely casted to int8. Clipping is going to be "
-				"performed.")
-		zero_point = relax.const(numpy.clip(zero_point.data.numpy(), -128, 127), dtype="int8")
-	return zero_point
+def qdq_zero_point(zero_point: relax.Constant | None) -> relax.Constant:
+	"""The zero point of relax.quantize and relax.dequantize, which only accept
+	int8 or float16 zero points: the other integer types (uint8) are passed as
+	float16, which represents exactly every integer up to 2048. A missing zero
+	point (optional in ONNX) is 0."""
+	if zero_point is None:
+		return relax.const(0, "int8")
+	if zero_point.struct_info.dtype == "int8":
+		return zero_point
+	z = zero_point.data.numpy()
+	if (numpy.abs(z) > 2048).any():
+		raise ValueError(f"Zero point {z} is not representable exactly in float16.")
+	return relax.const(z.astype("float16"), "float16")
+
+def quantized_dtype(zero_point: relax.Constant | None) -> str:
+	"""The type of a quantized tensor in ONNX is the type of its zero point
+	(uint8 when the zero point is missing)."""
+	return "uint8" if zero_point is None else zero_point.struct_info.dtype
 
 class QuantizeLinear(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
@@ -40,12 +46,13 @@ class QuantizeLinear(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		# https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html#quantizelinear-13
 		x = inputs[0]
 		y_scale = get_constant(inputs[1], params)
-		y_zero_point = get_constant(inputs[2], params)
+		y_zero_point = get_constant(inputs[2], params) if inputs[2] is not None else None
 		axis = attr.get("axis", 1)
 
-		y_zero_point  = convert_zero_point_for_relax(y_zero_point)
-
-		return relax.op.quantize(x, y_scale, y_zero_point, axis)
+		return relax.op.quantize(
+			x, y_scale, qdq_zero_point(y_zero_point), axis,
+			out_dtype=quantized_dtype(y_zero_point),
+		)
 
 class DequantizeLinear(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
@@ -54,12 +61,10 @@ class DequantizeLinear(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		params_var, params_val = params
 		x = inputs[0]
 		x_scale = get_constant(inputs[1], params)
-		x_zero_point = get_constant(inputs[2], params)
+		x_zero_point = get_constant(inputs[2], params) if inputs[2] is not None else None
 		axis = attr.get("axis", 1)
 
-		x_zero_point  = convert_zero_point_for_relax(x_zero_point)
-
-		return relax.op.dequantize(x, x_scale, x_zero_point, axis)
+		return relax.op.dequantize(x, x_scale, qdq_zero_point(x_zero_point), axis)
 
 # Bilinear operators ###########################################################
 
@@ -82,38 +87,52 @@ class QLinearConv(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 
 		auto_pad = attr.get("auto_pad", b"NOTSET").decode()
 
-		# NOTE: LLM generated but it seems good
-		ih, iw = topi.utils.get_const_tuple(relax.get_shape_of(X))[2:]
-		kh, kw = topi.utils.get_const_tuple(relax.get_shape_of(W))[2:]
-		sh, sw = attr.get("strides", (1, 1))
-		dh, dw = attr.get("dilations", (1, 1))
-		# 1. Calculate Effective Kernel Size (accounting for dilation)
-		k_eff_h = dh * (kh - 1) + 1
-		k_eff_w = dw * (kw - 1) + 1
-		# 2. Calculate Output Size (Ceil mode for SAME)
-		oh = math.ceil(ih / sh)
-		ow = math.ceil(iw / sw)
-		# 3. Calculate Total Padding needed
-		pad_h_total = max(0, (oh - 1) * sh + k_eff_h - ih)
-		pad_w_total = max(0, (ow - 1) * sw + k_eff_w - iw)
+		def same_padding_totals():
+			# Only SAME_* needs the spatial sizes, which must be static (YOLOv3
+			# for example has symbolic H and W).
+			ih, iw = topi.utils.get_const_tuple(relax.get_shape_of(X))[2:]
+			kh, kw = topi.utils.get_const_tuple(relax.get_shape_of(W))[2:]
+			sh, sw = attr.get("strides", (1, 1))
+			dh, dw = attr.get("dilations", (1, 1))
+			# Effective kernel size (accounting for dilation).
+			k_eff_h = dh * (kh - 1) + 1
+			k_eff_w = dw * (kw - 1) + 1
+			# With stride 1 the output size equals the input size, so the
+			# total padding does not depend on it.
+			if (sh, sw) == (1, 1):
+				return k_eff_h - 1, k_eff_w - 1
+			if not all(isinstance(d, int) for d in (ih, iw)):
+				raise NotImplementedError(
+					"QLinearConv auto_pad=SAME_* with stride > 1 needs static "
+					"spatial shapes, pass a shape_dict to from_onnx.")
+			# Output size (ceil mode for SAME).
+			oh = math.ceil(ih / sh)
+			ow = math.ceil(iw / sw)
+			# Total padding needed.
+			pad_h_total = max(0, (oh - 1) * sh + k_eff_h - ih)
+			pad_w_total = max(0, (ow - 1) * sw + k_eff_w - iw)
+			return pad_h_total, pad_w_total
 
+		# ONNX pads and Relax padding are both (top, left, bottom, right).
 		if auto_pad == "NOTSET":
-			pad_left, pad_right, pad_top, pad_bottom = attr.get("pads", (0, 0, 0, 0))
+			pad_top, pad_left, pad_bottom, pad_right = attr.get("pads", (0, 0, 0, 0))
 		elif auto_pad == "SAME_UPPER":
+			pad_h_total, pad_w_total = same_padding_totals()
 			pad_left = pad_w_total // 2
 			pad_right = pad_w_total - pad_left
 			pad_top = pad_h_total // 2
 			pad_bottom = pad_h_total - pad_top
 		elif auto_pad == "SAME_LOWER":
+			pad_h_total, pad_w_total = same_padding_totals()
 			pad_right = pad_w_total // 2
 			pad_left = pad_w_total - pad_right
 			pad_bottom = pad_h_total // 2
 			pad_top = pad_h_total - pad_bottom
 		elif auto_pad == "VALID":
-			pad_left, pad_right, pad_top, pad_bottom = 0, 0, 0, 0
+			pad_top, pad_left, pad_bottom, pad_right = 0, 0, 0, 0
 		else:
 			raise ValueError("Invalid auto_pad attribute '%s'" % auto_pad)
-		padding = pad_left, pad_right, pad_top, pad_bottom
+		padding = pad_top, pad_left, pad_bottom, pad_right
 
 		args = [
 			X, X_s, X_z,
@@ -123,9 +142,9 @@ class QLinearConv(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		if B:
 			args.append(B)
 		kwargs = dict(
-			strides=attr.get("strides", 1),
+			strides=attr.get("strides", (1, 1)),
 			padding=padding,
-			dilation=attr.get("dilations", 1),
+			dilation=attr.get("dilations", (1, 1)),
 			groups=attr.get("group", 1),
 			data_layout="NCHW",
 			kernel_layout="OIHW",
@@ -171,13 +190,13 @@ class QLinearMatMul(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
 	def _impl_v10(cls, bb, inputs, attr, params):
 		# https://onnx.ai/onnx/operators/onnx__QLinearMatMul.html#qlinearmatmul-10
-		A = inputs[0]
-		A_s = get_constant(inputs[1], params).data.numpy()
+		A   = inputs[0]
+		A_s = get_constant(inputs[1], params)
 		A_z = get_constant(inputs[2], params)
-		B = get_constant(inputs[3], params)
-		B_s = get_constant(inputs[4], params).data.numpy()
+		B   = get_constant(inputs[3], params)
+		B_s = get_constant(inputs[4], params)
 		B_z = get_constant(inputs[5], params)
-		Y_s = get_constant(inputs[6], params).data.numpy()
+		Y_s = get_constant(inputs[6], params)
 		Y_z = get_constant(inputs[7], params)
 
 		if len(relax.get_shape_of(A)) == 1:
@@ -186,11 +205,7 @@ class QLinearMatMul(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		if len(relax.get_shape_of(B)) == 1:
 			B = bb.normalize(relax.op.expand_dims(B, axis=1))
 
-		M = relax.const((A_s*B_s)/Y_s)
-		matmul = do_matmul(A, A_z, B, B_z)
-		res = matmul.astype("float32")
-		res = requantize(M, res, Y_z)
-		return res
+		return vtar_relax.op.qnn.linear(A, A_s, A_z, B, B_s, B_z, Y_s, Y_z)
 
 class QLinearMul(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
@@ -297,7 +312,7 @@ class QLinearGlobalAveragePool(relax.frontend.onnx.onnx_frontend.OnnxOpConverter
 		x_z = get_constant(inputs[2], params)
 		y_s = get_constant(inputs[3], params)
 		y_z = get_constant(inputs[4], params)
-		channels_last = attr["channels_last"]
+		channels_last = attr.get("channels_last", 0)
 
 		# relax.op.nn.avg_pool2d(...).astype("int32")
 		# NOTE: that astype("int32") is needed because for some reason Relax
@@ -306,7 +321,7 @@ class QLinearGlobalAveragePool(relax.frontend.onnx.onnx_frontend.OnnxOpConverter
 		res = vtar_relax.op.qnn.avg_pool2d(
 			x, x_s, x_z,
 			   y_s, y_z,
-			pool_size=x.struct_info.shape.values[2:],
+			pool_size=x.struct_info.shape.values[1:3] if channels_last else x.struct_info.shape.values[2:],
 			layout="NHWC" if channels_last else "NCHW",
 		)
 		return res
@@ -321,17 +336,21 @@ class QLinearAveragePool(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		y_s = get_constant(inputs[3], params)
 		y_z = get_constant(inputs[4], params)
 
-		auto_pad = attr['auto_pad']
-		ceil_mode = attr['ceil_mode']
-		channels_last = attr['channels_last']
-		count_include_pad = attr['count_include_pad']
+		auto_pad = attr.get('auto_pad', "NOTSET")
+		ceil_mode = attr.get('ceil_mode', 0)
+		channels_last = attr.get("channels_last", 0)
+		count_include_pad = attr.get('count_include_pad', 0)
 		kernel_shape = attr['kernel_shape']
 		pads = attr.get("pads", [0])
-		strides = attr['strides']
+		strides = attr.get('strides', [1] * len(kernel_shape))
+
+		if auto_pad not in (b"NOTSET", "NOTSET", b"VALID", "VALID"):
+			raise NotImplementedError(f"QLinearAveragePool auto_pad={auto_pad!r} is not supported.")
 
 		res = vtar_relax.op.qnn.avg_pool2d(
 			x, x_s, x_z,
 			   y_s, y_z,
+			pool_size=kernel_shape,
 			strides=strides,
 			padding=pads,
 			ceil_mode=ceil_mode,
@@ -371,14 +390,120 @@ class QLinearLeakyRelu(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 			v * relax.const(m, "float32"),
 			v * relax.const(m * alpha, "float32"),
 		)
-		return requantize(relax.const(1.0), res, convert_zero_point_for_relax(y_z))
+		return requantize(relax.const(1.0), res, y_z)
 
 # com.microsoft.QLinearReduceMean
 # com.microsoft.QLinearSigmoid
 # com.microsoft.QLinearSoftmax
 # com.microsoft.QLinearWhere
 
+class Squeeze(relax.frontend.onnx.onnx_frontend.Squeeze):
+	@classmethod
+	def _impl_v1(cls, bb, inputs, attr, params):
+		# Before opset 13 axes is an attribute, upstream only reads it from the
+		# second input and squeezes every unit dimension when it is missing.
+		axes = attr.get("axes")
+		if axes is not None:
+			inputs = [inputs[0], relax.const(list(axes), "int64")]
+		return cls._impl_v13(bb, inputs, attr, params)
+
+class NonMaxSuppression(relax.frontend.onnx.onnx_frontend.NonMaxSuppression):
+	@classmethod
+	def _impl_v10(cls, bb, inputs, attr, params):
+		# The spec says these are scalars but exporters often emit 1-element
+		# 1-D tensors, which upstream's int()/float() reject on NumPy 2.
+		inputs = list(inputs)
+		for i in range(2, min(len(inputs), 5)):
+			if isinstance(inputs[i], relax.Constant) and inputs[i].data.numpy().size == 1:
+				value = inputs[i].data.numpy().reshape(())
+				inputs[i] = relax.const(value, inputs[i].struct_info.dtype)
+		return super()._impl_v10(bb, inputs, attr, params)
+
+class TopK(relax.frontend.onnx.onnx_frontend.TopK):
+	@classmethod
+	def _impl_v11(cls, bb, inputs, attr, params):
+		k = inputs[1]
+		if isinstance(k, relax.Constant):
+			return super()._impl_v11(bb, inputs, attr, params)
+
+		# Data-dependent k (e.g. min(200, #NMS boxes) in SSD): sort the whole
+		# axis, then keep the first k entries with a dynamic slice.
+		data = inputs[0]
+		ndim = data.struct_info.ndim
+		axis = attr.get("axis", -1) % ndim
+		if attr.get("sorted", 1) != 1:
+			raise ValueError("TopK sorted must be 1 for Relax frontend")
+		res = bb.normalize(relax.op.topk(data, 0, axis, ret_type="both", largest=attr.get("largest", 1)))
+
+		k = bb.normalize(relax.op.astype(relax.op.reshape(k, (1,)), "int64"))
+		shape = bb.normalize(relax.op.shape_to_tensor(relax.op.shape_of(data)))
+		is_axis = relax.const(numpy.arange(ndim) == axis)
+		begin = relax.const(numpy.zeros(ndim), "int64")
+		end = bb.normalize(relax.op.where(is_axis, k, shape))
+		strides = relax.const(numpy.ones(ndim), "int64")
+		values = bb.normalize(relax.op.dynamic_strided_slice(res[0], begin, end, strides))
+		indices = bb.normalize(relax.op.dynamic_strided_slice(res[1], begin, end, strides))
+		# The slices have unknown shapes, which the ops using them cannot be
+		# legalized with (emit_te needs a ShapeExpr): k becomes a symbolic dim.
+		data_shape = data.struct_info.shape
+		if isinstance(data_shape, relax.ShapeExpr):
+			dims = list(data_shape.values)
+			dims[axis] = tir.Var("topk_k", "int64")
+			values = bb.match_cast(values, relax.TensorStructInfo(dims, values.struct_info.dtype))
+			indices = bb.match_cast(indices, relax.TensorStructInfo(dims, indices.struct_info.dtype))
+		return relax.Tuple([values, indices])
+
+class Gather(relax.frontend.onnx.onnx_frontend.Gather):
+	@classmethod
+	def _impl_v13(cls, bb, inputs, attr, params):
+		# Upstream gathers a single value from a shape and silently drops the
+		# other indices (e.g. Gather(Shape(x), [0, 2, 3, 1]) in YOLOv3).
+		data, indices = inputs[0], inputs[1]
+		if (isinstance(data, relax.ShapeExpr) and isinstance(indices, relax.Constant)
+				and indices.data.numpy().ndim == 1 and indices.data.numpy().size > 1):
+			values = [data.values[int(i)] for i in indices.data.numpy()]
+			if all(isinstance(v, tir.IntImm) for v in values):
+				return relax.const(numpy.array([int(v) for v in values], "int64"))
+			return relax.ShapeExpr(values)
+		return super()._impl_v13(bb, inputs, attr, params)
+
+class BatchNormalization(relax.frontend.onnx.onnx_frontend.BatchNormalization):
+	@classmethod
+	def _impl_v15(cls, bb, inputs, attr, params):
+		# Upstream leaves relax.nn.batch_norm in its default training mode,
+		# which normalizes with the statistics of the batch instead of the
+		# running mean and variance of the model (e.g. DenseNet).
+		return relax.op.nn.batch_norm(
+			inputs[0], gamma=inputs[1], beta=inputs[2],
+			moving_mean=inputs[3], moving_var=inputs[4],
+			epsilon=attr.get("epsilon", 1e-05), axis=1, training=False,
+		)
+
+class Slice(relax.frontend.onnx.onnx_frontend.Slice):
+	@classmethod
+	def _impl_v13(cls, bb, inputs, attr, params):
+		# Upstream does not fold a constant input, which breaks shape
+		# computations that end in a Reshape (e.g. in YOLOv3's head).
+		data = inputs[0]
+		params_ = [get_constant(inputs[i], params) for i in range(1, 5)]
+		if isinstance(data, relax.Constant) and all(p is None or isinstance(p, relax.Constant) for p in params_):
+			array = data.data.numpy()
+			starts, ends, axes, steps = (None if p is None else p.data.numpy().tolist() for p in params_)
+			axes = axes if axes is not None else list(range(len(starts)))
+			steps = steps if steps is not None else [1] * len(starts)
+			index = [slice(None)] * array.ndim
+			for s, e, a, st in zip(starts, ends, axes, steps):
+				index[a] = slice(s, e, st)
+			return relax.const(array[tuple(index)], data.struct_info.dtype)
+		return super()._impl_v13(bb, inputs, attr, params)
+
 convert_map = {
+	"BatchNormalization": BatchNormalization,
+	"Slice": Slice,
+	"Gather": Gather,
+	"TopK": TopK,
+	"Squeeze": Squeeze,
+	"NonMaxSuppression": NonMaxSuppression,
 	"QuantizeLinear": QuantizeLinear,
 	"DequantizeLinear": DequantizeLinear,
 	"QLinearConv": QLinearConv,
@@ -404,6 +529,19 @@ def from_onnx(
 	def my_get_convert_map() -> dict:
 		return original_get_convert_map() | convert_map
 
+	# Upstream get_converter picks versions[-1] (the newest implementation)
+	# when the model's opset is older than every implementation, e.g.
+	# ReduceMean (v13, v18) in an opset 12 model would use v18, which ignores
+	# the axes attribute. Fall back to the oldest implementation instead.
+	def my_get_converter(cls, opset):
+		versions = sorted(int(d.replace("_impl_v", "")) for d in dir(cls) if d.startswith("_impl_v"))
+		older = [v for v in versions if v <= opset]
+		version = older[-1] if older else versions[0]
+		return getattr(cls, f"_impl_v{version}")
+
+	OnnxOpConverter = relax.frontend.onnx.onnx_frontend.OnnxOpConverter
+	original_get_converter = OnnxOpConverter.__dict__["get_converter"]
+	OnnxOpConverter.get_converter = classmethod(my_get_converter)
 	original_get_convert_map = relax.frontend.onnx.onnx_frontend._get_convert_map
 	relax.frontend.onnx.onnx_frontend._get_convert_map = my_get_convert_map
 	try:
@@ -417,6 +555,7 @@ def from_onnx(
 		)
 	finally:
 		relax.frontend.onnx.onnx_frontend._get_convert_map = original_get_convert_map
+		OnnxOpConverter.get_converter = original_get_converter
 	return res
 
 from vtar.tir.util import prod # TODO: move prod in a util module inside vtar

@@ -580,8 +580,7 @@ def test_shift_bidirectional():
     A = tvm.runtime.tensor(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
     B = tvm.runtime.tensor(((rng.uniform(size=shape)-.5) * 10).astype("int32"), dev)
     C = tvm.runtime.tensor(numpy.zeros(shape, dtype="int8"), dev)
-    # FIXME: this should work with the argument reversed...
-    ex(B, A, C)
+    ex(A, B, C)
     A_np = A.numpy()
     B_np = B.numpy()
     C_np = numpy.where(B_np >= 0,  A_np >> B_np, A_np << -B_np).astype("int8")
@@ -645,6 +644,47 @@ def test_dlight_conv2d():
     mod.show()
     ex = tir.build(mod, target, vtar.tir.get_vtar_tir_transform())
 
+def check_conv2d_workload(wl):
+    """Runs the requantized convolution (with per-channel bidirectional shifts)
+    of the workload on the CPU and on VTA and compares them."""
+    func = vtar.topi.sq_ioa_conv2d_NCHWnc_from_workload(wl, env.BATCH, env.BLOCK_IN, env.BLOCK_OUT)
+
+    data_shape = [int(v) for v in func.struct_info.params[0].shape.values]
+    kernel_shape = [int(v) for v in func.struct_info.params[1].shape.values]
+    bias_shape = [int(v) for v in func.struct_info.params[2].shape.values]
+    res_shape = [int(v) for v in func.struct_info.params[-1].shape.values]
+
+    ex_cpu = tir.build(func, tvm.target.Target("llvm"))
+    ex_vta = tir.build(func, target, vtar.tir.get_actual_pipeline())
+    data_np = rng.integers(-128, 128, data_shape).astype('int8')
+    kernel_np = rng.integers(-128, 128, kernel_shape).astype('int8')
+    bias_np = rng.integers(-128, 128, bias_shape).astype('int32')
+    # VTA can only shift by small values!
+    scale_np = rng.integers(-7, 8, bias_shape).astype('int32')
+
+    res_zeros = numpy.zeros(res_shape, dtype='int8')
+    cpu_dev = tvm.device('cpu')
+
+    res_cpu = tvm.runtime.tensor(res_zeros, cpu_dev)
+    ex_cpu(
+        tvm.runtime.tensor(data_np, cpu_dev),
+        tvm.runtime.tensor(kernel_np, cpu_dev),
+        tvm.runtime.tensor(bias_np, cpu_dev),
+        tvm.runtime.tensor(scale_np, cpu_dev),
+        res_cpu
+    )
+
+    res_vta = tvm.runtime.tensor(res_zeros, dev)
+    ex_vta(
+        tvm.runtime.tensor(data_np, dev),
+        tvm.runtime.tensor(kernel_np, dev),
+        tvm.runtime.tensor(bias_np, dev),
+        tvm.runtime.tensor(scale_np, dev),
+        res_vta
+    )
+
+    numpy.testing.assert_equal(res_cpu.numpy(), res_vta.numpy())
+
 def test_resnet18_layers():
 
     workloads = vtar.topi.resnet18_workloads
@@ -654,44 +694,16 @@ def test_resnet18_layers():
         if idx == 0:
             continue
         print(idx, wl)
+        check_conv2d_workload(wl)
 
-        func = vtar.topi.sq_ioa_conv2d_NCHWnc_from_workload(wl, env.BATCH, env.BLOCK_IN, env.BLOCK_OUT)
-
-        data_shape = [int(v) for v in func.struct_info.params[0].shape.values]
-        kernel_shape = [int(v) for v in func.struct_info.params[1].shape.values]
-        bias_shape = [int(v) for v in func.struct_info.params[2].shape.values]
-        res_shape = [int(v) for v in func.struct_info.params[-1].shape.values]
-
-        ex_cpu = tir.build(func, tvm.target.Target("llvm"))
-        ex_vta = tir.build(func, target, vtar.tir.get_actual_pipeline())
-        data_np = rng.integers(-128, 128, data_shape).astype('int8')
-        kernel_np = rng.integers(-128, 128, kernel_shape).astype('int8')
-        bias_np = rng.integers(-128, 128, bias_shape).astype('int32')
-        # VTA can only shift by small values!
-        scale_np = rng.integers(-7, 8, bias_shape).astype('int32')
-
-        res_zeros = numpy.zeros(res_shape, dtype='int8')
-        cpu_dev = tvm.device('cpu')
-
-        res_cpu = tvm.runtime.tensor(res_zeros, cpu_dev)
-        ex_cpu(
-            tvm.runtime.tensor(data_np, cpu_dev),
-            tvm.runtime.tensor(kernel_np, cpu_dev),
-            tvm.runtime.tensor(bias_np, cpu_dev),
-            tvm.runtime.tensor(scale_np, cpu_dev),
-            res_cpu
-        )
-
-        res_vta = tvm.runtime.tensor(res_zeros, dev)
-        ex_vta(
-            tvm.runtime.tensor(data_np, dev),
-            tvm.runtime.tensor(kernel_np, dev),
-            tvm.runtime.tensor(bias_np, dev),
-            tvm.runtime.tensor(scale_np, dev),
-            res_vta
-        )
-
-        numpy.testing.assert_equal(res_cpu.numpy(), res_vta.numpy())
+def test_conv2d_one_pixel_output():
+    """With a 1x1 output (e.g. the classifier of DenseNet after the global
+    average pooling) the accumulator tile has the size of the cache of the
+    shifts and StorageRewrite could compute the shift in place of the shift
+    amounts (see vtar.tir.transform.SimplifyBidiShift)."""
+    #                                       inp     out    H  W     I     O  R  S pt pl pb pr dh dw sh sw
+    check_conv2d_workload(topi.nn.Workload("int8", "int8", 1, 1,   64,   32, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1))
+    check_conv2d_workload(topi.nn.Workload("int8", "int8", 1, 1, 1024, 1008, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1))
 
 def test_broadcast():
     # TODO: test also when w_z is a vector in the case of per-channel quantization.
@@ -1485,6 +1497,61 @@ def test_onnx_import_keep_params_in_input_or_not():
     _ = vtar.relax.frontend.onnx.from_onnx(onnx_model, keep_params_in_input=False)
     _ = vtar.relax.frontend.onnx.from_onnx(onnx_model, keep_params_in_input=True)
 
+# In ONNX the type of a quantized tensor is the type of its zero point, and
+# activations and weights can be uint8 or int8 independently. What you find in
+# practice (all produced by onnxruntime's quantizer):
+#  * U8S8, uint8 activations (asymmetric) and int8 weights (symmetric, zero
+#    point 0): the most common in existing models, e.g. most of the int8 models
+#    of the ONNX model zoo. It maps to the u8 x s8 dot products of x86 (VNNI).
+#  * S8S8, int8 activations and weights: the default of quantize_static in
+#    recent onnxruntime versions, with the QDQ format.
+#  * U8U8, uint8 activations and weights (asymmetric, zero point around 128):
+#    older models (the QOperator format of early onnxruntime versions).
+# VTA only computes in int8: QNNUint8ToInt8 shifts the uint8 tensors (and their
+# zero points) by -128, which leaves q - z (so the result) unchanged.
+
+def test_onnx_import_uint8():
+    # uint8 activations (zero points above 127, and 0 for the output of the
+    # first convolution whose saturation acts as a ReLU) must match the ONNX
+    # reference implementation.
+    from onnx.reference import ReferenceEvaluator
+    def weights():
+        return ", ".join(map(str, rng.integers(-40, 40, 4*4*3*3)))
+    onnx_model = onnx.parser.parse_model(f"""
+<
+    ir_version: 9,
+    opset_import: ["" : 19]
+>
+uint8_graph (float[1,4,6,6] x) => (float[1,4,6,6] y)
+<
+    float x_s = {{0.02}}, uint8 x_zp = {{200}},
+    int8[4,4,3,3] w1 = {{{weights()}}},
+    int8[4,4,3,3] w2 = {{{weights()}}},
+    float w_s = {{0.01}}, int8 w_zp = {{0}},
+    float y1_s = {{0.05}}, uint8 y1_zp = {{0}},
+    float y2_s = {{0.08}}, uint8 y2_zp = {{131}}
+>
+{{
+    x_q = QuantizeLinear (x, x_s, x_zp)
+    y1_q = QLinearConv <pads: ints = [1, 1, 1, 1]> (x_q, x_s, x_zp, w1, w_s, w_zp, y1_s, y1_zp)
+    y2_q = QLinearConv <pads: ints = [1, 1, 1, 1]> (y1_q, y1_s, y1_zp, w2, w_s, w_zp, y2_s, y2_zp)
+    y = DequantizeLinear (y2_q, y2_s, y2_zp)
+}}
+""")
+    onnx.checker.check_model(onnx_model)
+
+    mod = vtar.relax.frontend.onnx.from_onnx(onnx_model)
+    mod = vtar.relax.transform.LowerQNNOps()(mod)
+    vm = relax.VirtualMachine(tvm.compile(relax.get_pipeline("vtar_zero")(mod)), tvm.cpu())
+    reference = ReferenceEvaluator(onnx_model)
+    for _ in range(10):
+        x = (rng.random((1, 4, 6, 6)) * 8 - 6).astype("float32")
+        expected = reference.run(None, {"x": x})[0]
+        res = vm["main"](tvm.runtime.tensor(x)).numpy()
+        # The requantization multiplier is rounded to float32: at most one
+        # quantization step of difference.
+        numpy.testing.assert_allclose(res, expected, atol=0.08 + 1e-6)
+
 # Misc. tests ##################################################################
 
 def test_relax_metadata_serialization():
@@ -1569,3 +1636,31 @@ def test_can_prove_data_load_invariant_of_access_order():
 
 if __name__ == '__main__':
     testing.main()
+
+def test_simplify_ring_subtract_side():
+    # x - 0 with x bound to another operation: rewrite_call matches x through
+    # its binding, the side of the constant must not be taken from x.
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor((1, 4), dtype="int32"), y: R.Tensor((1, 4), dtype="int32")):
+            with R.dataflow():
+                a = x + y
+                b = a - R.const(0, "int32")
+                c = R.const(0, "int32") - a
+                gv = b * c
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((1, 4), dtype="int32"), y: R.Tensor((1, 4), dtype="int32")):
+            with R.dataflow():
+                a = x + y
+                c = -a
+                gv = a * c
+                R.output(gv)
+            return gv
+
+    ir.assert_structural_equal(vtar.relax.transform.SimplifyRing()(Module), Expected)

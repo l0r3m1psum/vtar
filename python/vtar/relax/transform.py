@@ -99,6 +99,14 @@ def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 				raise ValueError("Only dataflow blocks are supported")
 			with bb.dataflow():
 				for binding in block.bindings:
+					if isinstance(binding, relax.MatchCast):
+						# e.g. the symbolic k of TopK (frontend.onnx.TopK).
+						new_var = bb.match_cast(unpad(sub(binding.value)), binding.struct_info,
+							name_hint=binding.var.name_hint)
+						if not isinstance(binding.var, relax.DataflowVar):
+							new_var = bb.emit_output(new_var, name_hint=binding.var.name_hint)
+						remap[binding.var] = new_var
+						continue
 					if not isinstance(binding, relax.VarBinding):
 						raise ValueError("Only var bindings are supported")
 					value, channels = rewrite(binding.value)
@@ -177,34 +185,143 @@ def _layout_transform_numpy(data: numpy.ndarray, attrs) -> numpy.ndarray:
 	res[dst] = data
 	return res
 
+def _static_shape(call: relax.Call) -> List[int]:
+	"""The static output shape of the call, ValueError if it is symbolic."""
+	return [int(s) for s in call.struct_info.shape]
+
+def _reduce(f):
+	def fold(call, x):
+		axis = call.attrs.axis
+		axis = None if axis is None else tuple(int(a) for a in axis)
+		return f(x, axis=axis, keepdims=bool(call.attrs.keepdims))
+	return fold
+
+def _permute_dims(call, x):
+	axes = call.attrs.axes
+	return numpy.transpose(x, None if axes is None else [int(a) for a in axes])
+
+# Operators folded with numpy: op name -> (indices of the tensor arguments,
+# function of the call and of those arguments as numpy arrays). The result is
+# cast to the dtype of the call.
+_NUMPY_FOLDERS = {
+	"relax.layout_transform": ((0,), lambda call, x: _layout_transform_numpy(x, call.attrs)),
+	"relax.reshape":          ((0,), lambda call, x: x.reshape(_static_shape(call))),
+	"relax.expand_dims":      ((0,), lambda call, x: x.reshape(_static_shape(call))),
+	"relax.squeeze":          ((0,), lambda call, x: x.reshape(_static_shape(call))),
+	"relax.broadcast_to":     ((0,), lambda call, x: numpy.broadcast_to(x, _static_shape(call))),
+	"relax.permute_dims":     ((0,), _permute_dims),
+	"relax.astype":           ((0,), lambda call, x: x),
+	"relax.negative":         ((0,), lambda call, x: numpy.negative(x)),
+	"relax.add":              ((0, 1), lambda call, x, y: numpy.add(x, y)),
+	"relax.subtract":         ((0, 1), lambda call, x, y: numpy.subtract(x, y)),
+	"relax.multiply":         ((0, 1), lambda call, x, y: numpy.multiply(x, y)),
+	"relax.maximum":          ((0, 1), lambda call, x, y: numpy.maximum(x, y)),
+	"relax.minimum":          ((0, 1), lambda call, x, y: numpy.minimum(x, y)),
+	"relax.where":            ((0, 1, 2), lambda call, c, x, y: numpy.where(c, x, y)),
+	"relax.sum":              ((0,), _reduce(numpy.sum)),
+	"relax.max":              ((0,), _reduce(numpy.max)),
+	"relax.min":              ((0,), _reduce(numpy.min)),
+}
+
 @relax.expr_functor.mutator
-class _ConstantLayoutTransformFolder(relax.PyExprMutator):
+class _NumpyConstantFolder(relax.PyExprMutator):
 	def visit_call_(self, call):
 		call = super().visit_call_(call)
-		if not (isinstance(call.op, ir.Op) and call.op.name == "relax.layout_transform"):
+		if isinstance(call.op, ir.Op) and call.op.name == "relax.shape_to_tensor":
+			# Folded from the struct info of its argument: upstream FoldConstant
+			# crashes when the argument is a variable (e.g. bound to shape_of).
+			sinfo = call.args[0].struct_info
+			values = getattr(sinfo, "values", None)
+			if values is not None and all(isinstance(v, tir.IntImm) for v in values):
+				return relax.const(numpy.array([int(v) for v in values], "int64"), "int64")
 			return call
-		data = call.args[0]
-		if isinstance(data, relax.Var):
-			data = self.lookup_binding(data)
-		if not isinstance(data, relax.Constant):
+		folder = _NUMPY_FOLDERS.get(call.op.name) if isinstance(call.op, ir.Op) else None
+		if folder is None:
 			return call
+		tensor_args, fold = folder
+		args = []
+		for i in tensor_args:
+			arg = call.args[i]
+			if isinstance(arg, relax.Var):
+				arg = self.lookup_binding(arg)
+			if not isinstance(arg, relax.Constant):
+				return call
+			args.append(arg.data.numpy())
 		try:
-			return relax.const(_layout_transform_numpy(data.data.numpy(), call.attrs))
-		except ValueError:
+			res = fold(call, *args)
+		except (ValueError, TypeError):
 			return call
+		dtype = call.struct_info.dtype
+		# dtype passed explicitly: relax.const makes float64 arrays float32.
+		return relax.const(numpy.asarray(res).astype(dtype), dtype)
 
-def _fold_constant_layout_transforms(mod: tvm.IRModule) -> tvm.IRModule:
-	"""Folds the layout_transform of the constants (the packing of the weights,
-	biases and scales) with numpy.
-
-	relax.transform.FoldConstant would do it, but it compiles a kernel with
-	LLVM for every distinct shape (~300 for YOLOv3, ~7 s each with the Debug
-	build of TVM and LLVM) just to run it once."""
-	folder = _ConstantLayoutTransformFolder(mod)
+def _fold_constants_numpy(mod: tvm.IRModule) -> tvm.IRModule:
+	folder = _NumpyConstantFolder(mod)
 	for g_var, func in mod.functions_items():
 		if isinstance(func, relax.Function):
 			folder.builder_.update_func(g_var, folder.visit_expr(func))
-	return folder.builder_.get()
+	mod = folder.builder_.get()
+	return relax.transform.DeadCodeElimination()(mod)
+
+def _remove_fold_constant_leftovers(mod: tvm.IRModule) -> tvm.IRModule:
+	"""Upstream FoldConstant legalizes the operators to try to fold them and
+	the legalization of dynamic_strided_slice (e.g. TopK in SSD) emits a call
+	to a shape function, its tensor_to_shape and a match_cast of the shape
+	(with a new symbolic variable) even when nothing is folded. The shape
+	function is never added to the module (FuseOps then fails) and every run
+	adds symbolic variables with the same name (ConvertLayout then fails).
+	They are unused: remove them."""
+	defined = set(mod.get_global_vars())
+
+	def is_leftover(binding) -> bool:
+		if isinstance(binding, relax.MatchCast):
+			return isinstance(binding.struct_info, relax.ShapeStructInfo)
+		value = binding.value
+		if not isinstance(value, relax.Call) or not isinstance(value.op, ir.Op):
+			return False
+		if value.op.name == "relax.tensor_to_shape":
+			return True
+		return (value.op.name == "relax.call_tir" and isinstance(value.args[0], ir.GlobalVar)
+			and value.args[0] not in defined)
+
+	for g_var, func in list(mod.functions_items()):
+		if not isinstance(func, relax.Function) or not isinstance(func.body, relax.SeqExpr):
+			continue
+		blocks = list(func.body.blocks)
+		changed = True
+		while changed:
+			changed = False
+			used = set(relax.analysis.free_vars(func.body.body))
+			for block in blocks:
+				for binding in block.bindings:
+					used.update(relax.analysis.free_vars(binding.value))
+			new_blocks = []
+			for block in blocks:
+				bindings = [b for b in block.bindings if not (is_leftover(b) and b.var not in used)]
+				changed |= len(bindings) != len(block.bindings)
+				make = relax.DataflowBlock if isinstance(block, relax.DataflowBlock) else relax.BindingBlock
+				new_blocks.append(make(bindings))
+			blocks = new_blocks
+		body = relax.SeqExpr(blocks, func.body.body)
+		mod[g_var] = relax.Function(func.params, body, func.ret_struct_info, func.is_pure, func.attrs)
+	return mod
+
+@ir.transform.module_pass(opt_level=0)
+class FoldConstant:
+	"""relax.transform.FoldConstant without the leftovers of the operators it
+	could not fold (see _remove_fold_constant_leftovers)."""
+	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
+		return _remove_fold_constant_leftovers(relax.transform.FoldConstant()(mod))
+
+@ir.transform.module_pass(opt_level=0)
+class FoldConstantNumpy:
+	"""Folds the operators of _NUMPY_FOLDERS on constants with numpy (e.g. the
+	packing of the weights, the reshape of the biases and the zero point
+	corrections of LowerQNNOps). Run it before relax.transform.FoldConstant,
+	which would fold them too but compiles a kernel with LLVM for every
+	distinct shape (~3-12 s each, ~700 s for MobileNetV2) just to run it once."""
+	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
+		return _fold_constants_numpy(mod)
 
 @ir.transform.module_pass(opt_level=0)
 class GraphPack:
@@ -241,8 +358,7 @@ class GraphPack:
 			"relax.nn.conv2d": ["NCHW1n%dc" % c, "OIHW%do%di" % (c, c)],
 		})(mod)
 		mod = _pad_in_packed_layout(mod)
-		mod = _fold_constant_layout_transforms(mod)
-		return relax.transform.DeadCodeElimination()(mod)
+		return _fold_constants_numpy(mod)
 
 ################################################################################
 
@@ -338,9 +454,9 @@ class MaxpoolDequantizeQuantizeWrapper(relax.PyExprMutator):
 			except Exception as e:
 				raise ValueError("could not find quantization values") from e
 
-			res = self.builder_.emit(relax.op.dequantize(call.args[0], *quantize.args[1:]))
+			res = self.builder_.emit(relax.op.dequantize(call.args[0], *quantize.args[1:], axis=quantize.attrs.axis))
 			res = self.builder_.emit(relax.op.nn.max_pool2d(res, **to_dict(call.attrs)))
-			res = self.builder_.emit(relax.op.quantize(res, *quantize.args[1:]))
+			res = self.builder_.emit(relax.op.quantize(res, *quantize.args[1:], **to_dict(quantize.attrs)))
 		else:
 			res = call
 
@@ -386,124 +502,99 @@ class SimplifyConstAstype:
 
 		return rewriter.builder_.get()
 
-@relax.expr_functor.mutator
-class RingSimplifier(relax.PyExprMutator):
-	def __init__(self, mod: tvm.IRModule) -> None:
-		super().__init__(mod)
-		# Yes, the pattern of commutative operations is commutative.
-		self.const = relax.dpl.is_const()
-		self.var = relax.dpl.wildcard()
-		self.op = (
-			relax.dpl.is_op("relax.multiply")
-			| relax.dpl.is_op("relax.add")
-			| relax.dpl.is_op("relax.subtract")
-		)
-		self.pattern = self.op(self.const, self.var) | self.op(self.var, self.const)
+def _simplify_ring(func: relax.Function) -> relax.Function:
+	"""x + 0, 0 + x, x - 0, 0 - x, x * 1, 1 * x, x * 0 and 0 * x with x not a
+	constant (relax has no such simplification, FoldConstant needs all the
+	arguments constant). x is returned only if it has the struct info of the
+	call (shape and dtype), so a constant that broadcasts x to a larger shape
+	is kept. x * 0 becomes a zeros of the shape of the call."""
+	const = relax.dpl.is_const()
+	var = relax.dpl.wildcard()
+	ops = {name: relax.dpl.is_op(name) for name in ("relax.add", "relax.subtract", "relax.multiply")}
+	pattern = None
+	for op in ops.values():
+		p = op(const, var) | op(var, const)
+		pattern = p if pattern is None else pattern | p
 
-	def visit_function_(self, func: relax.Function) -> relax.Expr:
-		self.var2val = relax.analysis.get_var2val(func)
-		return super().visit_function_(func)
+	def rewriter(call: relax.Call, matches) -> relax.Expr:
+		c, x = matches[const], matches[var]
+		if isinstance(x, relax.Constant):
+			return call # FoldConstant's job.
+		c_np = c.data.numpy()
+		all_zero, all_one = bool((c_np == 0).all()), bool((c_np == 1).all())
+		# Which side the constant is on (x may be matched through a binding,
+		# so it is not necessarily the argument itself).
+		def is_c(arg) -> bool:
+			return arg.same_as(c) or isinstance(arg, relax.Constant)
+		if is_c(call.args[1]) and not is_c(call.args[0]):
+			const_first = False
+		elif is_c(call.args[0]) and not is_c(call.args[1]):
+			const_first = True
+		else:
+			return call
 
-	def visit_call_(self, call):
+		def same_sinfo(e: relax.Expr) -> bool:
+			return ir.structural_equal(e.struct_info, call.struct_info)
 
-		res = call
-		matched_expr = self.pattern.extract_matched_expr(call, self.var2val)
-		if matched_expr:
-			matched_const = matched_expr[self.const]
-			const = self.visit_expr(matched_const)
-			var = self.visit_expr(matched_expr[self.var])
-			const_np = const.data.numpy()
-			# TODO: what if both are const?
-			if call.op.name == "relax.multiply":
-				if (const_np == 1).all():
-					res = var
-				elif (const_np == 0).all():
-					res = const
-			if call.op.name == "relax.add":
-				if (const_np == 0).all():
-					res = var
-			if call.op.name == "relax.subtract":
-				if (const_np == 0).all():
-					is_lhs = matched_const.same_as(self.builder_.lookup_binding(call.args[0]))
-					if is_lhs:
-						res = relax.op.negative(var)
-					else:
-						res = var
-			# TODO: add support for division by one and shifts by zero.
+		name = call.op.name
+		if name == "relax.add" and all_zero and same_sinfo(x):
+			return x
+		if name == "relax.subtract" and all_zero and same_sinfo(x):
+			return relax.op.negative(x) if const_first else x
+		if name == "relax.multiply":
+			if all_one and same_sinfo(x):
+				return x
+			if all_zero:
+				# A zero of the shape of the result (c may be broadcast).
+				# Note that for floats this ignores x being inf or NaN.
+				if same_sinfo(c):
+					return c
+				sinfo = call.struct_info
+				if isinstance(sinfo, relax.TensorStructInfo) and sinfo.shape is not None:
+					return relax.op.zeros(sinfo.shape, sinfo.dtype)
+		# TODO: division by one and shifts by zero.
+		return call
 
-		if res is call:
-			new_args = [self.visit_expr(arg) for arg in call.args]
-			res = relax.Call(call.op, new_args, call.attrs, call.sinfo_args)
-		return res
+	return relax.dpl.rewrite_call(pattern, rewriter, func)
 
 @ir.transform.module_pass(opt_level=0)
 class SimplifyRing:
 	def transform_module(self, mod, ctx):
-		rewriter = RingSimplifier(mod)
-
-		for global_var, func in mod.functions.items():
+		mod = mod.clone()
+		for global_var, func in list(mod.functions.items()):
 			if isinstance(func, relax.Function):
-				old_func = func
-				updated_func = rewriter.visit_expr(old_func)
-				while not ir.structural_equal(updated_func, old_func):
-					old_func = updated_func
-					updated_func = rewriter.visit_expr(old_func)
-				updated_func = relax.analysis.remove_all_unused(updated_func)
-				rewriter.builder_.update_func(global_var, updated_func)
+				mod[global_var] = _simplify_ring(func)
+		return mod
 
-		return rewriter.builder_.get()
+def _simplify_add_chain(func: relax.Function) -> relax.Function:
+	"""(x + c1) + c2 -> x + (c1 + c2), with the constants on either side of
+	each add (relax has no reassociation). rewrite_call repeats until nothing
+	changes, so chains of any length end up with a single add. For floats
+	this can change the rounding."""
+	c1, c2, x = relax.dpl.is_const(), relax.dpl.is_const(), relax.dpl.wildcard()
+	add = relax.dpl.is_op("relax.add")
+	inner = add(c1, x) | add(x, c1)
+	pattern = add(inner, c2) | add(c2, inner)
 
-@relax.expr_functor.mutator
-class AddChainSimplifier(relax.PyExprMutator):
-	def __init__(self, mod: tvm.IRModule) -> None:
-		super().__init__(mod)
-		# lvN: = R.add(metadata["relax.expr.Constant"][N], lvO)
-		# lvM: = R.add(lvN, metadata["relax.expr.Constant"][M])
-		self.c1 = relax.dpl.is_const()
-		self.c2 = relax.dpl.is_const()
-		self.var = relax.dpl.wildcard()
-		# TODO: make this invariant to "chain" length
-		self.pattern = relax.dpl.is_op("relax.add")(
-			relax.dpl.is_op("relax.add")(self.c1, self.var),
-			self.c2
-		)
+	def rewriter(call: relax.Call, matches) -> relax.Expr:
+		if isinstance(matches[x], relax.Constant):
+			return call # FoldConstant's job.
+		dtype = call.struct_info.dtype
+		c = matches[c1].data.numpy() + matches[c2].data.numpy()
+		# Same dtype as the call, and the broadcast shape of x, c1 and c2 is
+		# the one of the call.
+		return relax.op.add(matches[x], relax.const(c.astype(dtype), dtype))
 
-	def visit_function_(self, func: relax.Function) -> relax.Expr:
-		self.var2val = relax.analysis.get_var2val(func)
-		return super().visit_function_(func)
-
-	def visit_call_(self, call: relax.Call) -> relax.Expr:
-		# We rebuild the graph.
-		new_args = [self.visit_expr(arg) for arg in call.args]
-
-		res = call
-		matched_expr = self.pattern.extract_matched_expr(call, self.var2val)
-		if matched_expr:
-			new_data = matched_expr[self.c1].data.numpy() + matched_expr[self.c2].data.numpy()
-			new_var = self.visit_expr(matched_expr[self.var])
-
-			res = relax.op.add(new_var, relax.const(new_data))
-
-		if res is call:
-			res = relax.Call(call.op, new_args, call.attrs, call.sinfo_args)
-		return res
+	return relax.dpl.rewrite_call(pattern, rewriter, func)
 
 @ir.transform.module_pass(opt_level=0)
 class AddChainSimplify:
 	def transform_module(self, mod, ctx):
-		rewriter = AddChainSimplifier(mod)
-
-		for global_var, func in mod.functions.items():
+		mod = mod.clone()
+		for global_var, func in list(mod.functions.items()):
 			if isinstance(func, relax.Function):
-				old_func = func
-				updated_func = rewriter.visit_expr(old_func)
-				while not ir.structural_equal(updated_func, old_func):
-					old_func = updated_func
-					updated_func = rewriter.visit_expr(old_func)
-				updated_func = relax.analysis.remove_all_unused(updated_func)
-				rewriter.builder_.update_func(global_var, updated_func)
-
-		return rewriter.builder_.get()
+				mod[global_var] = _simplify_add_chain(func)
+		return mod
 
 @relax.expr_functor.mutator
 class FunctionToBindRewriter(relax.PyExprMutator):
@@ -594,84 +685,63 @@ def print_report(mod, ctx):
 	counter.print_report()
 	return mod
 
+def _remove_relu(func: relax.Function) -> relax.Function:
+	"""relu(astype(maximum(c, x))) with c <= 0 -> astype(maximum(0, x)): the
+	clip of the requantization already removes the negative values relu would
+	(c is the zero point clamp), so the relu is folded into it. x is kept only
+	if maximum(0, x) has the shape of maximum(c, x) (c does not broadcast it)."""
+	c, x = relax.dpl.is_const(), relax.dpl.wildcard()
+	maximum = relax.dpl.is_op("relax.maximum")
+	clip = maximum(c, x) | maximum(x, c)
+	pattern = relax.dpl.is_op("relax.nn.relu")(relax.dpl.is_op("relax.astype")(clip))
+
+	def rewriter(call: relax.Call, matches) -> relax.Expr:
+		if not (matches[c].data.numpy() <= 0).all():
+			return call
+		data = matches[x]
+		if not ir.structural_equal(data.struct_info.shape, call.struct_info.shape):
+			return call
+		res = relax.op.maximum(relax.const(0, data.struct_info.dtype), data)
+		return relax.op.astype(res, call.struct_info.dtype)
+
+	return relax.dpl.rewrite_call(pattern, rewriter, func)
+
 @ir.transform.module_pass(opt_level=0)
 class RemoveRelu:
 	def transform_module(self, mod, ctx):
-		pat_input = relax.dpl.wildcard()
-		pat_const = relax.dpl.is_const()
-
-		pattern = relax.dpl.is_op("relax.maximum")(pat_const, pat_input)
-		pattern = relax.dpl.is_op("relax.astype")(pattern)
-		pattern = relax.dpl.is_op("relax.nn.relu")(pattern)
-		# NOTE: this pattern matches only if used from relax.dpl.rewrite_call
-		# and not if used bear from a relax.PyExprVisitor.visit_call_
-		# the problem may be caused by the fact that if the operation is
-		# interleaved with other like so
-		# relax.maximum
-		# relax.add
-		# relax.astype
-		# relax.relu
-
-		def rewriter(call, match_map) -> relax.Expr:
-			const_expr = match_map[pat_const]
-			input_expr = match_map[pat_input]
-
-			const_np = const_expr.data.numpy()
-			if (const_np <= 0).all():
-				res = relax.op.maximum(relax.const(0, input_expr.struct_info.dtype), input_expr)
-				res = relax.op.astype(res, dtype=call.struct_info.dtype)
-			else:
-				res = call
-
-			return res
-
-		for global_var, func in mod.functions.items():
+		mod = mod.clone()
+		for global_var, func in list(mod.functions.items()):
 			if isinstance(func, relax.Function):
-				new_func = relax.dpl.rewrite_call(pattern, rewriter, func)
-				new_func = relax.analysis.remove_all_unused(new_func)
-				mod.update_func(global_var, new_func)
-
+				mod[global_var] = _remove_relu(func)
 		return mod
+
+def _rewrite_bidi_shift(func: relax.Function) -> relax.Function:
+	"""where(s >= 0, x >> s, x << -s) -> bidi_shift(x, s) (also with > and
+	the comparison written as 0 <= s or 0 < s; with s = 0 both branches are x).
+	"""
+	x, s, zero = relax.dpl.wildcard(), relax.dpl.is_const(), relax.dpl.is_const()
+	op = relax.dpl.is_op
+	positive = ((op("relax.greater_equal") | op("relax.greater"))(s, zero)
+		| (op("relax.less_equal") | op("relax.less"))(zero, s))
+	pattern = op("relax.where")(positive, op("relax.right_shift")(x, s),
+		op("relax.left_shift")(x, op("relax.negative")(s)))
+
+	def rewriter(call: relax.Call, matches) -> relax.Expr:
+		if not (matches[zero].data.numpy() == 0).all():
+			return call
+		# Same struct info as the where: the dtype of x and the broadcast
+		# shape of x and s.
+		return vtar_relax.op.bidi_shift(matches[x], matches[s])
+
+	return relax.dpl.rewrite_call(pattern, rewriter, func)
 
 @ir.transform.module_pass(opt_level=0)
 class RewriteBidiShift:
 	def transform_module(self, mod, ctx):
-		data_pat = relax.dpl.wildcard()
-		shift_pat = relax.dpl.is_const()
-		zero_pat = relax.dpl.is_const()
-
-		pattern = relax.dpl.is_op("relax.where")(
-			(
-				relax.dpl.is_op("relax.greater_equal")
-				| relax.dpl.is_op("relax.greater")
-			)(shift_pat, zero_pat)
-			| (
-				relax.dpl.is_op("relax.less_equal")
-				| relax.dpl.is_op("relax.less")
-			)(zero_pat, shift_pat),
-			relax.dpl.is_op("relax.right_shift")(data_pat, shift_pat),
-			relax.dpl.is_op("relax.left_shift")(
-				data_pat,
-				relax.dpl.is_op("relax.negative")(shift_pat)
-			),
-		)
-
-		def rewriter(call, match_map) -> relax.Expr:
-			const_expr = match_map[zero_pat]
-
-			const_np = const_expr.data.numpy()
-			res = call
-			if (const_np == 0).all():
-				res = vtar_relax.op.bidi_shift(match_map[data_pat], match_map[shift_pat])
-
-			return res
-
-		for global_var, func in mod.functions.items():
+		mod = mod.clone()
+		for global_var, func in list(mod.functions.items()):
 			if isinstance(func, relax.Function):
-				new_func = relax.dpl.rewrite_call(pattern, rewriter, func)
-				new_func = relax.analysis.remove_all_unused(new_func)
-				mod.update_func(global_var, new_func)
-
+				mod[global_var] = _rewrite_bidi_shift(func)
 		return mod
 
 # Re-scale (RS) from "Speed up integer-arithmetic-only inference via
@@ -1049,20 +1119,24 @@ class RewriteQDQPatterns:
 		pattern = qadd | qconv2d
 
 		def rewriter(call: relax.Call, match_map: ir.Map) -> relax.Expr:
+			def tensor_zp(tensor, zp):
+				return int_zero_point(match_map[zp], match_map[tensor].struct_info.dtype)
+			def output_zp(quantize, zp):
+				return int_zero_point(match_map[zp], str(match_map[quantize].attrs.out_dtype))
 			if qadd in match_map:
 				res = vtar_relax.op.qnn.add(
-					match_map[qadd_a], match_map[qadd_a_s], match_map[qadd_a_zp],
-					match_map[qadd_b], match_map[qadd_b_s], match_map[qadd_b_zp],
-					match_map[qadd_c_s], match_map[qadd_c_zp],
+					match_map[qadd_a], match_map[qadd_a_s], tensor_zp(qadd_a, qadd_a_zp),
+					match_map[qadd_b], match_map[qadd_b_s], tensor_zp(qadd_b, qadd_b_zp),
+					match_map[qadd_c_s], output_zp(qadd, qadd_c_zp),
 				)
 				if qadd_relu in match_map:
 					res = relax.op.nn.relu(res)
 				return res
 			else:
 				args = [
-					match_map[qconv2d_x], match_map[qconv2d_x_s], match_map[qconv2d_x_zp],
-					match_map[qconv2d_w], match_map[qconv2d_w_s], match_map[qconv2d_w_zp],
-					match_map[qconv2d_y_s], match_map[qconv2d_y_zp],
+					match_map[qconv2d_x], match_map[qconv2d_x_s], tensor_zp(qconv2d_x, qconv2d_x_zp),
+					match_map[qconv2d_w], match_map[qconv2d_w_s], tensor_zp(qconv2d_w, qconv2d_w_zp),
+					match_map[qconv2d_y_s], output_zp(qconv2d, qconv2d_y_zp),
 				]
 				if qconv2d_b in match_map:
 					if qconv2d_b_s in match_map:
@@ -1089,7 +1163,10 @@ class RewriteQDQPatterns:
 						).astype("int32")
 					)
 					args.append(b)
-				new_attrs = {str(k): v for k, v in dict(match_map[qconv2d_conv].attrs).items()}
+				# Since TVM 0.23 the attributes are not a dict anymore.
+				attrs = match_map[qconv2d_conv].attrs
+				new_attrs = {k: getattr(attrs, k) for k in ("strides", "padding", "dilation",
+					"groups", "data_layout", "kernel_layout", "out_layout")}
 				res = vtar_relax.op.qnn.conv2d(*args, **new_attrs)
 				if qconv2d_relu in match_map:
 					res = relax.op.nn.relu(res)
@@ -1110,17 +1187,53 @@ def clamp(data: relax.Expr, min, max) -> relax.Expr:
 
 def const_astype(x: relax.Constant, dtype: str) -> relax.Constant:
 	# TODO: check that conversion is safe to do
-	return relax.const(x.data.numpy().astype(dtype))
+	# dtype passed explicitly: relax.const makes a float64 numpy scalar float32.
+	return relax.const(numpy.asarray(x.data.numpy()).astype(dtype), dtype)
+
+def int_range(dtype: str) -> Tuple[int, int]:
+	return int(tir.min_value(dtype).value), int(tir.max_value(dtype).value)
+
+def clamp_cast(x: relax.Expr, dtype: str, float_input: bool = True) -> relax.Expr:
+	"""x (float32, or int32 if not float_input) saturated to the range of the
+	integer dtype and cast to it."""
+	lo, hi = int_range(dtype)
+	if float_input:
+		lo, hi = float(lo), float(hi)
+	return clamp(x, lo, hi).astype(dtype)
+
+def int_zero_point(zero_point: relax.Constant, dtype: str) -> relax.Constant:
+	"""The zero point of relax.quantize and relax.dequantize (float16 for the
+	types that are not int8, see frontend.onnx.qdq_zero_point) as an integer
+	constant of the type of the quantized tensor."""
+	if zero_point.struct_info.dtype == dtype:
+		return zero_point
+	return const_astype(zero_point, dtype)
 
 def requantize(s: relax.Constant, x: relax.Expr, z: relax.Constant) -> relax.Expr:
+	"""round(s*x) + z, saturated to the type of z (the quantized output)."""
 	res = x
 	if not (s.data.numpy() == 1).all():
 		res *= s
+	# Rounded before adding the zero point, like onnxruntime: with the halves
+	# rounded to even an odd zero point would flip the ties.
+	res = round_half_to_even(res)
 	if not (z.data.numpy() == 0).all():
 		res += const_astype(z, "float32")
-	res = relax.op.round(res)
-	res = clamp(res, -128., 127.).astype("int8")
-	return res
+	return clamp_cast(res, z.struct_info.dtype)
+
+def round_half_to_even(x: relax.Expr) -> relax.Expr:
+	"""Rounds like ONNX QuantizeLinear (and onnxruntime): relax.op.round rounds
+	the halves away from zero, which on the exact float products of the
+	requantization differs by one step often enough to drift in deep models
+	(MobileNetV2)."""
+	# Only float arithmetic (no boolean tensors, which GraphPack cannot pack):
+	# tie and odd are 0 or 1, and a tie rounded to an odd number is moved back
+	# by one towards zero.
+	r = relax.op.round(x)
+	half = relax.const(0.5, "float32")
+	tie = relax.const(1.0, "float32") - relax.op.sign(relax.op.abs(relax.op.abs(r - x) - half))
+	odd = relax.op.floor_mod(r, relax.const(2.0, "float32"))
+	return r - tie * odd * relax.op.sign(x)
 
 # Maximum right shift of a single VTA ALU SHR instruction (the shift amount is
 # a signed VTA_LOG_ACC_WIDTH = 5 bit number in the hardware).
@@ -1131,6 +1244,111 @@ def reshape_if_needed(x: relax.Constant, shape: Tuple[int, int, int, int]) -> re
 	# FIXME: GrapPhack breaks if scalar are reshaped to (1, 1, 1, 1)...
 	res = relax.const(x_np.reshape(shape)) if x_np.shape else x
 	return res
+
+def uint8_to_int8_expr(x: relax.Expr) -> relax.Expr:
+	"""The uint8 x as the int8 x - 128: with the zero point shifted too the
+	quantized value q - z does not change."""
+	return (x.astype("int32") - relax.const(128, "int32")).astype("int8")
+
+def int8_to_uint8_expr(x: relax.Expr) -> relax.Expr:
+	"""The inverse of uint8_to_int8_expr."""
+	return (x.astype("int32") + relax.const(128, "int32")).astype("uint8")
+
+def _shifted_zero_point(zero_point: relax.Constant) -> relax.Constant:
+	return relax.const(zero_point.data.numpy().astype(numpy.int32) - 128, "int8")
+
+# For each qnn operator the (tensor, zero point) argument pairs of its inputs
+# and the argument of the zero point of its output.
+_QNN_ZERO_POINT_ARGS = {
+	"relax.qnn.conv2d": (((0, 2), (3, 5)), 7),
+	"relax.qnn.linear": (((0, 2), (3, 5)), 7),
+	"relax.qnn.add": (((0, 2), (3, 5)), 7),
+	"relax.qnn.avg_pool2d": (((0, 2),), 4),
+}
+
+@relax.expr_functor.mutator
+class _QNNUint8ToInt8Mutator(relax.PyExprMutator):
+	def _call_of(self, var: relax.Expr, op_name: str) -> relax.Call | None:
+		if not isinstance(var, relax.Var):
+			return None
+		value = self.lookup_binding(var)
+		if isinstance(value, relax.Call) and getattr(value.op, "name", "") == op_name:
+			return value
+		return None
+
+	def _int8_source(self, x: relax.Expr) -> relax.Expr | None:
+		"""v if x is int8_to_uint8_expr(v)."""
+		cast = self._call_of(x, "relax.astype")
+		add = self._call_of(cast.args[0], "relax.add") if cast is not None else None
+		if add is None or not isinstance(add.args[1], relax.Constant) or add.args[1].data.numpy().tolist() != 128:
+			return None
+		widen = self._call_of(add.args[0], "relax.astype")
+		if widen is None or widen.args[0].struct_info.dtype != "int8":
+			return None
+		return widen.args[0]
+
+	def _to_int8(self, x: relax.Expr) -> relax.Expr:
+		if isinstance(x, relax.Constant):
+			return relax.const((x.data.numpy().astype(numpy.int16) - 128).astype(numpy.int8), "int8")
+		# The output of another qnn operator: the conversions cancel out.
+		source = self._int8_source(x)
+		if source is not None:
+			return source
+		# Quantized directly to int8.
+		quantize = self._call_of(x, "relax.quantize")
+		if quantize is not None:
+			data, scale, zero_point = quantize.args
+			return relax.op.quantize(data, scale, _shifted_zero_point(zero_point),
+				axis=quantize.attrs.axis, out_dtype="int8")
+		return uint8_to_int8_expr(x)
+
+	def visit_call_(self, call: relax.Call) -> relax.Expr:
+		op_name = getattr(call.op, "name", "")
+		call = super().visit_call_(call)
+		if op_name == "relax.dequantize":
+			# Dequantized directly from int8.
+			source = self._int8_source(call.args[0])
+			if source is None:
+				return call
+			_, scale, zero_point = call.args
+			return relax.op.dequantize(source, scale, _shifted_zero_point(zero_point),
+				axis=call.attrs.axis, out_dtype=call.attrs.out_dtype)
+		if op_name not in _QNN_ZERO_POINT_ARGS:
+			return call
+		inputs, output_zp = _QNN_ZERO_POINT_ARGS[op_name]
+		args = list(call.args)
+		changed = False
+		for t_idx, zp_idx in inputs:
+			if args[t_idx].struct_info.dtype == "uint8":
+				args[t_idx] = self._to_int8(args[t_idx])
+				args[zp_idx] = _shifted_zero_point(args[zp_idx])
+				changed = True
+		out_uint8 = args[output_zp].struct_info.dtype == "uint8"
+		if out_uint8:
+			args[output_zp] = _shifted_zero_point(args[output_zp])
+			changed = True
+		if not changed:
+			return call
+		res = relax.Call(call.op, args, call.attrs, call.sinfo_args)
+		return int8_to_uint8_expr(res) if out_uint8 else res
+
+@ir.transform.module_pass(opt_level=0)
+class QNNUint8ToInt8:
+	"""Computes the qnn operators on uint8 tensors with int8 ones (VTA only
+	supports int8): the uint8 q with zero point z becomes the int8 q - 128 with
+	zero point z - 128, which is exact since q - z does not change (and the
+	uint8 saturation at 0, often an implicit ReLU, becomes the int8 one at
+	-128). The outputs are converted back to uint8 for the other operators,
+	the conversions between two qnn operators cancel out and the ones next to
+	a quantize or dequantize are folded in them."""
+	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
+		mutator = _QNNUint8ToInt8Mutator(mod)
+		for global_var, func in mod.functions.items():
+			if isinstance(func, relax.Function):
+				updated_func = mutator.visit_expr(func)
+				updated_func = relax.analysis.remove_all_unused(updated_func)
+				mutator.builder_.update_func(global_var, updated_func)
+		return mutator.builder_.get()
 
 @relax.expr_functor.mutator
 class ReQuantizeMutator(relax.PyExprMutator):
@@ -1147,6 +1365,12 @@ class ReQuantizeMutator(relax.PyExprMutator):
 				w, w_s, w_zp,
 				y_s, y_zp,
 			) = call.args[:8]
+			x = self.visit_expr(x)
+			# VTA only supports int8 (see QNNUint8ToInt8), other types are
+			# computed on the CPU.
+			out_dtype = y_zp.struct_info.dtype
+			def finish(res):
+				return clamp_cast(res, out_dtype, float_input=False)
 			x_s = x_s.data.numpy()
 			w_s = w_s.data.numpy()
 			y_s = y_s.data.numpy()
@@ -1235,7 +1459,7 @@ class ReQuantizeMutator(relax.PyExprMutator):
 					res = relax.op.left_shift(res, relax.const(n_val, "int32"))
 				if (y_zp.data.numpy() != 0).any():
 					res += const_astype(y_zp, "int32")
-				return clamp(res, -128, 127).astype("int8")
+				return finish(res)
 			shift_dir = -n.reshape(1, -1, 1, 1)
 			# This implements round to nearest after multiplication because the
 			# semantics of x >> n is floor(x*2**(-n)) and to get round(x*2**(-n))
@@ -1258,9 +1482,7 @@ class ReQuantizeMutator(relax.PyExprMutator):
 				# fragile (also the transform that binds scalars does not recognize
 				# tensors of shape (1, 1, 1, 1) as equivalent to scalars)
 				res += const_astype(reshape_if_needed(y_zp, (1, -1, 1, 1)), "int32")
-			res = clamp(res, -128, 127).astype("int8")
-
-			return res
+			return finish(res)
 
 		return super().visit_call_(call)
 
@@ -1284,11 +1506,49 @@ class ReQuantize:
 # TODO: use decimal module to determine the correctly rounded result for the
 # multiplier M
 
+def _conv2d_of_ones_numpy(call: relax.Call, x: relax.Expr, kwargs: dict):
+	"""A function of the (OIHW, constant) weights w that returns
+	conv2d(ones_like(x), w) as an int32 numpy array, or None if the shapes are
+	not static or the layouts are not NCHW/OIHW. With an input of ones every
+	output is the sum of the weights inside the (padded) window, so the weights
+	are summed over the input channels (whatever the groups are) and
+	accumulated over the kernel positions on a padded mask of ones."""
+	if (kwargs["data_layout"], kwargs["kernel_layout"], kwargs["out_layout"]) != ("NCHW", "OIHW", "NCHW"):
+		return None
+	if not isinstance(call.args[3], relax.Constant):
+		return None
+	try:
+		_, _, h, w_ = [int(d) for d in x.struct_info.shape]
+		_, _, oh, ow = [int(d) for d in call.struct_info.shape]
+	except (TypeError, ValueError):
+		return None
+	sh, sw = kwargs["strides"]
+	dh, dw = kwargs["dilation"]
+	padding = list(kwargs["padding"])
+	pt, pl, pb, pr = padding if len(padding) == 4 else padding * 2
+	mask = numpy.zeros((h + pt + pb, w_ + pl + pr), numpy.int64)
+	mask[pt:pt + h, pl:pl + w_] = 1
+
+	def ones_conv(weights: numpy.ndarray) -> numpy.ndarray:
+		wsum = weights.astype(numpy.int64).sum(axis=1) # (O, KH, KW)
+		res = numpy.zeros((wsum.shape[0], oh, ow), numpy.int64)
+		for kh in range(wsum.shape[1]):
+			for kw in range(wsum.shape[2]):
+				window = mask[kh*dh:kh*dh + (oh - 1)*sh + 1:sh, kw*dw:kw*dw + (ow - 1)*sw + 1:sw]
+				res += wsum[:, kh, kw, None, None] * window[None]
+		return res[None].astype(numpy.int32)
+	return ones_conv
+
 @relax.expr_functor.mutator
 class LowerQNNOpsMutator(relax.PyExprMutator):
 	def visit_call_(self, call: relax.Call) -> relax.Call:
-		res = call
 		op_name = getattr(call.op, "name", "")
+		if op_name in ("relax.qnn.conv2d", "relax.qnn.add", "relax.qnn.linear", "relax.qnn.avg_pool2d"):
+			# The arguments may refer to variables that were re-bound by an
+			# earlier rewrite, the lowering must use the new ones.
+			call = self.builder_.normalize(
+				relax.Call(call.op, [self.visit_expr(a) for a in call.args], call.attrs, call.sinfo_args))
+		res = call
 		if op_name == "relax.qnn.conv2d":
 			(
 				x, x_s, x_zp,
@@ -1299,10 +1559,12 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 
 			kwargs = vtar_relax.op.qnn.conv2d_attrs_to_dict(call.attrs)
 			kwargs["out_dtype"] = "int32"
+			# In float32 like onnxruntime (x_s*w_s/y_s), in float64 the
+			# multiplier can differ in the last bit and some outputs by one.
 			m = relax.const(
-				(x_s.data.numpy().astype("float64")
-					* w_s.data.numpy().astype("float64"))
-				/ y_s.data.numpy().astype("float64"),
+				(x_s.data.numpy().astype("float32")
+					* w_s.data.numpy().astype("float32"))
+				/ y_s.data.numpy().astype("float32"),
 				dtype="float32"
 			)
 			x_ones = relax.op.ones_like(x)
@@ -1313,13 +1575,24 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 			x_zp_zero = (x_zp.data.numpy() == 0).all()
 			w_zp_zero = (w_zp.data.numpy() == 0).all()
 
+			# conv2d(ones_like(x), ...) depends only on the weights: with static
+			# shapes compute it with numpy, upstream FoldConstant would compile
+			# three LLVM kernels per convolution to fold it (~10 s).
+			ones_conv = _conv2d_of_ones_numpy(call, x, kwargs)
 			res = relax.op.nn.conv2d(x, w, **kwargs)
 			if not x_zp_zero:
-				res -= x_zp_int*relax.op.nn.conv2d(x_ones, w, **kwargs)
+				if ones_conv is not None:
+					res -= relax.const(x_zp_int.data.numpy() * ones_conv(w.data.numpy()))
+				else:
+					res -= x_zp_int*relax.op.nn.conv2d(x_ones, w, **kwargs)
 			if not w_zp_zero:
 				res -= w_zp_int*relax.op.nn.conv2d(x, w_ones, **kwargs)
 			if not x_zp_zero and not w_zp_zero:
-				res += x_zp_int*w_zp_int*relax.op.nn.conv2d(x_ones, w_ones, **kwargs)
+				if ones_conv is not None:
+					res += relax.const(x_zp_int.data.numpy() * w_zp_int.data.numpy()
+						* ones_conv(numpy.ones(w.data.numpy().shape, "int32")))
+				else:
+					res += x_zp_int*w_zp_int*relax.op.nn.conv2d(x_ones, w_ones, **kwargs)
 			if b:
 				res += relax.op.reshape(b, (1, -1, 1, 1))
 				# res += reshape_if_needed(b, (1, -1, 1, 1))
@@ -1339,9 +1612,13 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 			) = call.args
 			# C = (A_s * (A - A_z) + B_s * (B - B_z))/C_s + C_z
 			# C = A_s/C_s * (A - A_z) + B_s/C_s * (B - B_z) + C_z
-			c_s_float = c_s.data.numpy().astype("float64")
-			a_m_float = a_s.data.numpy().astype("float64") / c_s_float
-			b_m_float = b_s.data.numpy().astype("float64") / c_s_float
+			# In float32 and with the zero point added before rounding, like
+			# onnxruntime. Its x86 kernel uses fused multiply-adds on the uint8
+			# values, so a near tie can still round differently (EfficientNet-
+			# Lite4 has 1 such output in 100k in its first QLinearAdd).
+			c_s_float = c_s.data.numpy().astype("float32")
+			a_m_float = a_s.data.numpy().astype("float32") / c_s_float
+			b_m_float = b_s.data.numpy().astype("float32") / c_s_float
 			a_m = relax.const(a_m_float, dtype="float32")
 			b_m = relax.const(b_m_float, dtype="float32")
 
@@ -1360,7 +1637,10 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 				rhs *= b_m
 
 			res = lhs + rhs
-			res = requantize(relax.const(1.0), res, c_zp)
+			if not (c_zp.data.numpy() == 0).all():
+				res += const_astype(c_zp, "float32")
+			res = round_half_to_even(res)
+			res = clamp_cast(res, c_zp.struct_info.dtype)
 		elif op_name == "relax.qnn.linear":
 			(
 				x, x_s, x_zp,
@@ -1376,8 +1656,9 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 				/ y_s.data.numpy().astype("float64"),
 				dtype="float32"
 			)
-			x_zp_int = reshape_if_needed(const_astype(x_zp, "int32"), (1, -1, 1, 1))
-			w_zp_int = reshape_if_needed(const_astype(w_zp, "int32"), (1, -1, 1, 1))
+			# x is (M, K) and w is (K, N): a per-channel w_zp is along N.
+			x_zp_int = const_astype(x_zp, "int32")
+			w_zp_int = reshape_if_needed(const_astype(w_zp, "int32"), (1, -1))
 
 			x_zp_zero = (x_zp.data.numpy() == 0).all()
 			w_zp_zero = (w_zp.data.numpy() == 0).all()
@@ -1404,15 +1685,20 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 			) = call.args
 
 			m = relax.const(x_s.data.numpy()/y_s.data.numpy())
-			res = relax.op.nn.avg_pool2d(
-				data=x.astype("int32"),
-				**vtar_relax.op.qnn.avg_pool2d_attrs_to_dict(call.attrs)
-			).astype("int32")
+			# The average is taken in float32 (like the multiplier of the
+			# requantization): an int32 average truncates and biases every
+			# output by up to one input step (amplified by m), e.g. in
+			# SqueezeNet's global average pool.
+			res = x.astype("int32")
 			if (x_zp.data.numpy() != 0).any():
-				res -= const_astype(x_zp, "int32")
+				res -= reshape_if_needed(const_astype(x_zp, "int32"), (1, -1, 1, 1))
+			res = relax.op.nn.avg_pool2d(
+				data=res.astype("float32"),
+				**vtar_relax.op.qnn.avg_pool2d_attrs_to_dict(call.attrs)
+			)
 			res = requantize(
 				reshape_if_needed(m, (1, -1, 1, 1)),
-				res.astype("float32"),
+				res,
 				reshape_if_needed(y_zp, (1, -1, 1, 1))
 			)
 

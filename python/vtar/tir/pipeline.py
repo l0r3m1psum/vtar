@@ -31,6 +31,7 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         # Must run before InjectVirtualThread: in the single thread view the
         # ALU operations can be made in-place (required by VTA), after the
         # injection the buffer of the other thread is still alive.
+        transform.SimplifyBidiShift,
         tvm.tir.transform.StorageRewrite(),
         # Virtual threads are injected after the coproc scopes and their
         # dependency tokens have been created (like in the old TVM, where

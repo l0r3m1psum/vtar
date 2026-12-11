@@ -136,36 +136,35 @@ def avg_pool2d_int(
 def bidi_shift(x: te.Tensor, a: te.Tensor) -> te.Tensor:
 	"""
 	Bidirectional shift: Right shift if a >= 0, Left shift if a < 0.
-	Supports arbitrary N-dimensional tensors and standard broadcasting.
+	Supports arbitrary N-dimensional tensors and NumPy broadcasting of both
+	operands (like the struct info of relax.bidi_shift, inferred as for
+	relax.right_shift).
 	"""
-	x_shape = x.shape
-	a_shape = a.shape
+	def is_one(dim) -> bool:
+		return isinstance(dim, (int, tir.IntImm)) and int(dim) == 1
 
-	# Calculate padding for standard right-aligned broadcasting
-	# e.g., if x is (N, C, H, W) and a is (C, 1, 1), pad_len is 1.
-	pad_len = len(x_shape) - len(a_shape)
+	rank = max(len(x.shape), len(a.shape))
+	x_shape = [1] * (rank - len(x.shape)) + list(x.shape)
+	a_shape = [1] * (rank - len(a.shape)) + list(a.shape)
+	# A dimension of 1 is broadcast to the other one, symbolic dimensions
+	# must be equal.
+	out_shape = [ad if is_one(xd) else xd for xd, ad in zip(x_shape, a_shape)]
+
+	def operand_indices(t: te.Tensor, indices) -> list:
+		# Right-aligned, a unit dimension is indexed with 0 only where it is
+		# broadcast (so that the common case keeps the plain indices).
+		pad = rank - len(t.shape)
+		return [0 if is_one(t.shape[i]) and not is_one(out_shape[i + pad]) else indices[i + pad]
+			for i in range(len(t.shape))]
 
 	def _compute(*indices):
-		a_indices = []
-
-		# Map indices to support broadcasting 'a' onto 'x'
-		for i in range(len(a_shape)):
-			x_dim_idx = i + pad_len
-			dim = a_shape[i]
-
-			is_broadcast = hasattr(dim, "value") and dim.value == 1
-
-			a_idx = 0 if is_broadcast else indices[x_dim_idx]
-			a_indices.append(a_idx)
-
-		x_val = x(*indices)
-		a_val = a(*a_indices)
-
+		x_val = x(*operand_indices(x, indices))
+		a_val = a(*operand_indices(a, indices))
 		return tir.Select(a_val >= 0, x_val >> a_val, x_val << -a_val)
 
 	# TODO: "res" is a stupid name, change it to have a naming convention like
 	# the other topi functions.
-	return te.compute(x_shape, _compute, name="res")
+	return te.compute(out_shape, _compute, name="res")
 
 def sq_ioa_conv2d_NCHWnc(
 	data: te.Tensor,

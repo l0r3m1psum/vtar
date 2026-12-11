@@ -66,9 +66,9 @@ def infer_struct_info_qnn_add_op(call: relax.Call, ctx: relax.BlockBuilder) -> r
     out_shape = get_broadcast_shape(out_shape, c_zp_sinfo.shape)
 
     # https://github.com/microsoft/onnxruntime/blob/6ee4ea3b05423aaa3ecd3698a56b83eb45f4b2ad/docs/ContribOperators.md#com.microsoft.QLinearAdd
-    # We follow the ONNX semantics of the output having the same device as the
-    # two quantized input tensors. Same for vdevice.
-    out_dtype = a_sinfo.dtype
+    # Like in ONNX the output has the type of its zero point (the inputs can be
+    # uint8 or int8 independently), and the vdevice of the first input.
+    out_dtype = c_zp_sinfo.dtype
     out_vdevice = a_sinfo.vdevice
 
     # TODO: I have no idea if this is correct.
@@ -99,10 +99,13 @@ def add(
     op = ir.Op.get("relax.qnn.add")
     return relax.Call(op, (a, s_a, z_a, b, s_b, z_b, s_c, z_c))
 
+import collections
+
 def conv2d_attrs_to_dict(attrs: ir.DictAttrs) -> dict:
     strides = [int(s) for s in attrs["strides"]]
     padding = [int(p) for p in attrs["padding"]]
-    dilation = [int(d) for d in attrs["dilation"]]
+    attrs_dilation = attrs["dilation"]
+    dilation = [int(d) for d in (attrs_dilation if isinstance(attrs_dilation, collections.abc.Iterable) else [attrs_dilation])]
     groups = int(attrs["groups"])
     data_layout = str(attrs["data_layout"])
     kernel_layout = str(attrs["kernel_layout"])
@@ -413,15 +416,13 @@ qnn_linear_op.add_argument("y_zero_point", "Tensor", "Zero point of the output."
 qnn_linear_op.add_argument("B", "Optional[Tensor]", "Optional bias tensor.")
 
 def linear(
-    a: relax.Expr,
     x: relax.Expr, x_scale: relax.Expr, x_zero_point: relax.Expr,
     w: relax.Expr, w_scale: relax.Expr, w_zero_point: relax.Expr,
     y_scale: relax.Expr, y_zero_point: relax.Expr,
     B: relax.Expr | None = None,
 ) -> relax.Call:
-    pass
     op = ir.Op.get("relax.qnn.linear")
-    args = [a, x, x_scale, x_zero_point, w, w_scale, w_zero_point, y_scale, y_zero_point]
+    args = [x, x_scale, x_zero_point, w, w_scale, w_zero_point, y_scale, y_zero_point]
     if B is not None:
         args.append(B)
     return relax.Call(op, tuple(args))
