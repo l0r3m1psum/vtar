@@ -34,10 +34,11 @@ def _is_vta_conv2d(call: relax.Call) -> bool:
 	)
 
 def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
-	"""Pads the output channels of the VTA convolutions to a multiple of
-	cfactor (with zero weights), carries the padding through the element-wise
-	operators that follow (padding their per-channel constants) and slices it
-	away before any other operator. ConvertLayout can then pack them."""
+	"""Pads the input and output channels of the VTA convolutions to a
+	multiple of cfactor (with zero weights), carries the padding of the output
+	through the element-wise operators that follow (padding their per-channel
+	constants) and slices it away before any other operator, except a VTA
+	convolution that takes it as is. ConvertLayout can then pack them."""
 	bb = relax.BlockBuilder()
 	remap = {}
 	orig_channels = {} # padded var -> channels before padding
@@ -74,10 +75,22 @@ def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 		if _is_vta_conv2d(value):
 			w = value.args[1].data.numpy()
 			out_channels, in_channels = w.shape[:2]
-			if out_channels % cfactor and in_channels % cfactor == 0 and args[0] not in orig_channels:
-				w = numpy.pad(w, [(0, (-out_channels) % cfactor), (0, 0), (0, 0), (0, 0)])
+			in_pad, out_pad = (-in_channels) % cfactor, (-out_channels) % cfactor
+			if in_pad or out_pad:
+				if in_pad:
+					# The padded input channels meet zero weights, their
+					# values do not matter: the output of a padded convolution
+					# is used as is, any other input is padded with zeros (e.g.
+					# ShuffleNet's 58 channels coming out of the channel
+					# shuffle and the depthwise convolutions).
+					if args[0] not in orig_channels:
+						args[0] = bb.emit(relax.op.nn.pad(args[0], [0, 0, 0, in_pad, 0, 0, 0, 0]))
+				else:
+					assert args[0] not in orig_channels
+				w = numpy.pad(w, [(0, out_pad), (0, in_pad), (0, 0), (0, 0)])
 				args[1] = relax.const(w)
-				return relax.Call(value.op, args, value.attrs, value.sinfo_args), out_channels
+				call = relax.Call(value.op, args, value.attrs, value.sinfo_args)
+				return call, (out_channels if out_pad else None)
 		padded = {orig_channels[a] for a in args if isinstance(a, relax.Var) and a in orig_channels}
 		if getattr(value.op, "name", "") in _PACKED_ELEMWISE_OPS and len(padded) == 1:
 			channels = padded.pop()
@@ -86,6 +99,8 @@ def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 			# Every operand must now broadcast with the padded channels.
 			if all(
 				(isinstance(a, relax.Var) and a in orig_channels)
+				# e.g. the PrimValue bounds of relax.clip
+				or not isinstance(a.struct_info, relax.TensorStructInfo)
 				or len(_get_shape(a)) < 2 or _get_shape(a)[1] in (1, full)
 				for a in new_args
 			):
@@ -339,8 +354,8 @@ class GraphPack:
 	operators in vtar.relax.op) and the channel concatenations. Two things are
 	missing:
 	  * relax.nn.pad has no FRelaxInferLayout, see _pad_in_packed_layout;
-	  * convolutions whose output channels are not a multiple of the block
-	    are not converted, they are padded with zero weights first
+	  * convolutions whose input or output channels are not a multiple of
+	    the block are not converted, they are padded with zero weights first
 	    (_pad_conv_channels).
 	Every conv2d whose channels are multiples of the block is converted,
 	including the floating point ones."""

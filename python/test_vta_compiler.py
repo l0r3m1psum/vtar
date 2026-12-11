@@ -1370,6 +1370,41 @@ def test_graphpack_tuple_get_item():
     mod = vtar.relax.transform.GraphPack()(bb.get())
     assert relax.analysis.well_formed(mod)
 
+def test_graphpack_pads_input_channels():
+    # ShuffleNet v2: 1x1 convolutions with 24, 58, 116 or 232 input channels
+    # (after the channel shuffle). Both convolutions must be packed: the first
+    # with its input padded with zeros, the second taking the (padded) output
+    # of the first as is, and the results must not change.
+    bb = relax.BlockBuilder()
+    x = relax.Var("x", relax.TensorStructInfo((1, 24, 7, 7), "int8"))
+    w1 = rng.integers(-128, 128, (58, 24, 1, 1), dtype="int8")
+    w2 = rng.integers(-128, 128, (40, 58, 1, 1), dtype="int8")
+    b1 = rng.integers(-1000, 1000, (1, 58, 1, 1), dtype="int32")
+    with bb.function("main", [x]):
+        with bb.dataflow():
+            c1 = bb.emit(relax.op.nn.conv2d(x, relax.const(w1), out_dtype="int32"))
+            a1 = bb.emit(relax.op.add(c1, relax.const(b1)))
+            r1 = bb.emit(relax.op.astype(relax.op.clip(a1, -128, 127), "int8"))
+            c2 = bb.emit(relax.op.nn.conv2d(r1, relax.const(w2), out_dtype="int32"))
+            out = bb.emit_output(c2)
+        bb.emit_func_output(out)
+    mod = bb.get()
+    packed = vtar.relax.transform.GraphPack()(mod)
+    assert relax.analysis.well_formed(packed)
+    convs = []
+    relax.analysis.post_order_visit(packed["main"], lambda e: convs.append(e)
+        if isinstance(e, relax.Call) and getattr(e.op, "name", "") == "relax.nn.conv2d" else None)
+    assert [str(c.attrs.data_layout) for c in convs] == ["NCHW1n16c"] * 2
+
+    # The CPU can't run the packed conv2d, the padding (before ConvertLayout)
+    # is what must not change the results.
+    padded = tvm.IRModule({"main": vtar.relax.transform._pad_conv_channels(mod["main"], 16)})
+    data = rng.integers(-128, 128, (1, 24, 7, 7), dtype="int8")
+    def run(m):
+        vm = relax.VirtualMachine(tvm.compile(m, target="llvm"), tvm.cpu())
+        return vm["main"](tvm.runtime.tensor(data)).numpy()
+    numpy.testing.assert_equal(run(padded), run(mod))
+
 
 # ONNX tests ###################################################################
 

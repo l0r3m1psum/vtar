@@ -495,9 +495,22 @@ class Conv2DPrime(VTAScheduleRule):
         in_h, in_w = int(data_shape[2]), int(data_shape[3])
         stride_h = (in_h - kh) // (i_ext - 1) if i_ext > 1 else 1
         stride_w = (in_w - kw) // (j_ext - 1) if j_ext > 1 else 1
-        oc_block, h_block, w_block = choose_conv2d_tiles(
-            env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,
-            len(remaining_block_rvs), self.v_threads)
+        v_threads = self.v_threads
+        try:
+            oc_block, h_block, w_block = choose_conv2d_tiles(
+                env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,
+                len(remaining_block_rvs), v_threads)
+        except ValueError:
+            if v_threads == 1:
+                raise
+            # No tiling splits the output channels between the threads, e.g.
+            # an odd number of channel blocks (the 1000 classes of DenseNet's
+            # last 1x1 convolution, padded to 63 blocks): no virtual threads
+            # for this convolution.
+            v_threads = 1
+            oc_block, h_block, w_block = choose_conv2d_tiles(
+                env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,
+                len(remaining_block_rvs), v_threads)
         ic_block = 16 // env.BLOCK_IN
         b_out, b_inn = sch.split(b_o, (None, b_block))
         oc_out, oc_inn = sch.split(c_o, (None, oc_block))
@@ -523,8 +536,8 @@ class Conv2DPrime(VTAScheduleRule):
         # and sch.bind after it fails the compact dataflow check.
         # If it is not divisible T.where is generated which is then lowered to
         # an "if" which we can't compile!
-        if self.v_threads > 1 and sch.get(oc_out).extent % self.v_threads == 0:
-            tx, oc_out = sch.split(oc_out, (self.v_threads, None))
+        if v_threads > 1 and sch.get(oc_out).extent % v_threads == 0:
+            tx, oc_out = sch.split(oc_out, (v_threads, None))
             sch.reorder(tx, b_out)
             sch.annotate(tx, "vtar.vthread", 1)
 
