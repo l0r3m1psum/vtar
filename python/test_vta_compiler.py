@@ -1370,6 +1370,41 @@ def test_graphpack_tuple_get_item():
     mod = vtar.relax.transform.GraphPack()(bb.get())
     assert relax.analysis.well_formed(mod)
 
+@pytest.mark.parametrize("transposed", [False, True])
+def test_linear_to_conv2d(transposed):
+    # The fully connected layers (QLinearMatMul, and QGemm with transB, i.e.
+    # permute_dims of the constant weights) become 1x1 convolutions for VTA,
+    # with the same results once lowered.
+    k, n = 40, 24
+    w = rng.integers(-128, 128, (n, k) if transposed else (k, n), dtype="int8")
+    b = rng.integers(-1000, 1000, (n,), dtype="int32")
+    def const(v, dtype):
+        return relax.const(numpy.array(v, dtype))
+    bb = relax.BlockBuilder()
+    x = relax.Var("x", relax.TensorStructInfo((1, k), "int8"))
+    with bb.function("main", [x]):
+        with bb.dataflow():
+            wt = bb.emit(relax.op.permute_dims(relax.const(w))) if transposed else relax.const(w)
+            y = bb.emit(vtar.relax.op.qnn.linear(
+                x, const(0.05, "float32"), const(3, "int8"),
+                wt, const(rng.uniform(0.001, 0.01, n), "float32"), const(0, "int8"),
+                const(0.5, "float32"), const(-7, "int8"), relax.const(b)))
+            out = bb.emit_output(y)
+        bb.emit_func_output(out)
+    mod = bb.get()
+    conv = vtar.relax.transform.LinearToConv2d()(mod)
+    ops = []
+    relax.analysis.post_order_visit(conv["main"], lambda e: ops.append(e.op.name)
+        if isinstance(e, relax.Call) and isinstance(e.op, ir.Op) else None)
+    assert "relax.qnn.linear" not in ops and "relax.qnn.conv2d" in ops
+
+    data = rng.integers(-128, 128, (1, k), dtype="int8")
+    def run(m):
+        m = vtar.relax.transform.LowerQNNOps()(m)
+        vm = relax.VirtualMachine(tvm.compile(m, target="llvm"), tvm.cpu())
+        return vm["main"](tvm.runtime.tensor(data)).numpy().astype("int32")
+    numpy.testing.assert_allclose(run(conv), run(mod), atol=1)
+
 def test_graphpack_pads_input_channels():
     # ShuffleNet v2: 1x1 convolutions with 24, 58, 116 or 232 input channels
     # (after the channel shuffle). Both convolutions must be packed: the first

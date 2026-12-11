@@ -200,6 +200,8 @@ def vtar_qnn_pipeline(rescale: bool = False) -> tvm.transform.Pass:
 		*([vtar.relax.transform.ReScale()] if rescale else []),
 		# VTA only supports int8.
 		vtar.relax.transform.QNNUint8ToInt8(),
+		# The fully connected layers as 1x1 convolutions, for VTA.
+		vtar.relax.transform.LinearToConv2d(),
 		vtar.relax.transform.ReQuantize(),
 		vtar.relax.transform.LowerQNNOps(),
 		# Fast, before the upstream one (which compiles a kernel per fold).

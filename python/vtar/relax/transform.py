@@ -1366,6 +1366,63 @@ class QNNUint8ToInt8:
 		return mutator.builder_.get()
 
 @relax.expr_functor.mutator
+class _LinearToConv2dMutator(relax.PyExprMutator):
+	def _constant(self, expr: relax.Expr):
+		"""The value of expr if it is a constant, or the transpose of one (the
+		transB of QGemm), else None."""
+		if isinstance(expr, relax.Var):
+			expr = self.lookup_binding(expr)
+		if isinstance(expr, relax.Constant):
+			return expr.data.numpy()
+		if (isinstance(expr, relax.Call) and getattr(expr.op, "name", "") == "relax.permute_dims"
+				and expr.attrs.axes is None):
+			value = self._constant(expr.args[0])
+			return None if value is None else value.T
+		return None
+
+	def visit_call_(self, call: relax.Call) -> relax.Expr:
+		call = super().visit_call_(call)
+		if getattr(call.op, "name", "") != "relax.qnn.linear":
+			return call
+		x, x_s, x_zp, w, w_s, w_zp, y_s, y_zp = call.args[:8]
+		w_value = self._constant(w)
+		consts = [x_s, x_zp, w_s, w_zp, y_s, y_zp] + list(call.args[8:])
+		x_sinfo = x.struct_info
+		if (w_value is None or w_value.ndim != 2 or w_value.dtype != numpy.int8
+				or x_sinfo.dtype != "int8" or x_sinfo.ndim != 2
+				or not all(isinstance(c, relax.Constant) for c in consts)):
+			return call
+		(m, k), n = _get_shape(x), w_value.shape[1]
+		# x (M, K) @ w (K, N) is the 1x1 convolution of x as (M, K, 1, 1) with
+		# w.T as (N, K, 1, 1): a per-channel w_zp and w_s along N become per
+		# output channel.
+		x4 = self.builder_.emit(relax.op.reshape(x, (m, k, 1, 1)))
+		w4 = relax.const(numpy.ascontiguousarray(w_value.T).reshape(n, k, 1, 1))
+		args = [x4, x_s, x_zp, w4, w_s, w_zp, y_s, y_zp] + list(call.args[8:])
+		conv = self.builder_.emit(vtar_relax.op.qnn.conv2d(*args))
+		return relax.op.reshape(conv, (m, n))
+
+@ir.transform.module_pass(opt_level=0)
+class LinearToConv2d:
+	"""Rewrites the int8 relax.qnn.linear with constant weights (the fully
+	connected layers, ONNX QGemm and QLinearMatMul) as 1x1 relax.qnn.conv2d, so
+	that they run on VTA like the convolutions (with the same integer-only
+	requantization). On the CPU they are a plain matmul that reads the
+	weights with a stride of N elements: 7.6 s for the first fully connected
+	layer of VGG-16 (25088x4096) on the ZCU104.
+
+	Run it after QNNUint8ToInt8 (VTA only supports int8) and before
+	ReQuantize."""
+	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
+		mutator = _LinearToConv2dMutator(mod)
+		for global_var, func in mod.functions.items():
+			if isinstance(func, relax.Function):
+				updated_func = mutator.visit_expr(func)
+				updated_func = relax.analysis.remove_all_unused(updated_func)
+				mutator.builder_.update_func(global_var, updated_func)
+		return mutator.builder_.get()
+
+@relax.expr_functor.mutator
 class ReQuantizeMutator(relax.PyExprMutator):
 	def visit_call_(self, call: relax.Call) -> relax.Call:
 		if getattr(call.op, "name", "") == "relax.qnn.add":
