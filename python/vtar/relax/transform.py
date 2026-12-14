@@ -453,6 +453,18 @@ _QDQ_MOVABLE = {
 	"relax.permute_dims", "relax.concat", "relax.nn.max_pool2d",
 }
 
+# Operators that read only the shape (and possibly the type) of some of their
+# arguments, not their values: for each one the indices of these arguments. A
+# dequantization there is useless (e.g. the Dequantize -> Shape of the flatten
+# exported by PyTorch, ONNX Shape takes a tensor).
+_METADATA_ONLY_ARGS = {
+	"relax.shape_of": (0,),
+	"relax.zeros_like": (0,),
+	"relax.ones_like": (0,),
+	"relax.full_like": (0,),
+	"relax.collapse_sum_like": (1,),
+}
+
 def _is_op(e: relax.Expr, *names: str) -> bool:
 	return isinstance(e, relax.Call) and isinstance(e.op, ir.Op) and e.op.name in names
 
@@ -516,11 +528,13 @@ class _QDQPropagator(relax.PyExprMutator):
 		call = super().visit_call_(call)
 		if _is_op(call, "relax.quantize"):
 			return self._hoist(call)
-		if _is_op(call, *_QDQ_MOVABLE):
+		if _is_op(call, *_QDQ_MOVABLE, *_METADATA_ONLY_ARGS):
 			return self._sink(call)
 		return call
 
 	def _sink(self, f: relax.Call) -> relax.Expr:
+		if f.op.name in _METADATA_ONLY_ARGS:
+			return self._skip_metadata_dequantize(f)
 		# F(d(x1, p), ..., d(xn, p)) -> d(F(x1, ..., xn), p), for activations
 		# (the dequantizations of constants are for RewriteQDQPatterns).
 		ds = [self._value(a) for a in _data_args(f)]
@@ -532,6 +546,28 @@ class _QDQPropagator(relax.PyExprMutator):
 			return f
 		moved = self.builder_.emit(_with_data_args(f, [d.args[0] for d in ds]))
 		return relax.op.dequantize(moved, *ds[0].args[1:], axis, ds[0].attrs.out_dtype)
+
+	def _skip_metadata_dequantize(self, f: relax.Call) -> relax.Expr:
+		# F(d(x, p)) -> F(x) when F reads only the shape of x (any p, the
+		# dequantization keeps the shape). The *_like operators also take the
+		# type of x when they have no dtype: the float one is made explicit.
+		args = list(f.args)
+		for i in _METADATA_ONLY_ARGS[f.op.name]:
+			d = self._value(args[i])
+			if _is_op(d, "relax.dequantize"):
+				args[i] = d.args[0]
+		if all(a.same_as(b) for a, b in zip(args, f.args)):
+			return f
+		name, dtype = f.op.name, f.struct_info.dtype if isinstance(f.struct_info, relax.TensorStructInfo) else None
+		if name == "relax.shape_of":
+			return relax.op.shape_of(args[0])
+		if name == "relax.zeros_like":
+			return relax.op.zeros_like(args[0], dtype)
+		if name == "relax.ones_like":
+			return relax.op.ones_like(args[0], dtype)
+		if name == "relax.full_like":
+			return relax.op.full_like(args[0], args[1], dtype)
+		return relax.op.collapse_sum_like(*args)
 
 	def _hoist(self, q: relax.Call) -> relax.Expr:
 		x = self._value(q.args[0])
@@ -558,9 +594,12 @@ class PropagateQDQ:
 	    F(d(x1, p), ..., d(xn, p)) -> d(F(x1, ..., xn), p)
 	    q(F(x1, ..., xn), p)       -> F(q(x1, p), ..., q(xn, p))
 	    q(d(x, p), p)              -> x
-	with F in _QDQ_MOVABLE. Per channel parameters are moved only through a
-	transposition (which moves their axis), a concatenation along another
-	axis and a max pooling along C, and max pooling needs positive scales.
+	    G(d(x, p))                 -> G(x)
+	with F in _QDQ_MOVABLE and G an operator that reads only the shape of that
+	argument (see _METADATA_ONLY_ARGS). Per channel parameters are moved only
+	through a transposition (which moves their axis), a concatenation along
+	another axis and a max pooling along C, and max pooling needs positive
+	scales.
 	CSE then merges the copies made by hoisting, e.g. q(cat(d(x), d(y)), p)
 	and q(d(x), p) both give q(d(x), p)."""
 	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
