@@ -250,6 +250,13 @@ def vtar_actual_pipeline():
 					"relax.dequantize": customize_legalize_dequantize,
 				}, enable_warning=True
 			),
+			# Fuses the chains of operators left to the CPU (e.g. the
+			# requantizations of DenseNet, each operator was a pass over the
+			# whole tensor), the "default" pipeline below does not. The VTA
+			# operators are still calls to the functions of
+			# FuseOpsByPattern here, which FuseOps leaves alone.
+			relax.transform.AnnotateTIROpPattern(),
+			relax.transform.FuseOps(),
 			relax.transform.FuseTIR(),
 			# TODO: identify which transformations are necessary from the "default" pipeline
 			relax.get_pipeline("default"),
