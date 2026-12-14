@@ -21,5 +21,6 @@ tvm.script.relax.qnn.conv2d = relax.op.qnn.conv2d
 tvm.script.relax.qnn.avg_pool2d = relax.op.qnn.avg_pool2d
 tvm.script.relax.qnn.linear = relax.op.qnn.linear
 tvm.script.relax.qnn.concat = relax.op.qnn.concat
+tvm.script.relax.qnn.mean = relax.op.qnn.mean
 
 del tvm, types

@@ -922,6 +922,7 @@ _QNN_SCALE_ARGS = {
 	"relax.qnn.conv2d": ((1, 0), (6, None)),
 	"relax.qnn.linear": ((1, 0), (6, None)),
 	"relax.qnn.avg_pool2d": ((1, 0), (3, None)),
+	"relax.qnn.mean": ((1, 0), (3, None)),
 	"relax.qnn.add": ((1, 0), (4, 3), (6, None)),
 	"relax.quantize": ((1, None),),
 	"relax.dequantize": ((1, 0),),
@@ -1258,13 +1259,25 @@ class RewriteQDQPatterns:
 		qadd = qadd_relu(qadd) | qadd
 		qadd = relax.dpl.is_op("relax.quantize")(qadd, qadd_c_s, qadd_c_zp)
 
+		# ONNX ReduceMean between a DequantizeLinear and a QuantizeLinear (the
+		# global average pooling of ShuffleNet).
+		qmean_x = relax.dpl.wildcard()
+		qmean_x_s = relax.dpl.is_const()
+		qmean_x_zp = relax.dpl.is_const()
+		qmean_y_s = relax.dpl.is_const()
+		qmean_y_zp = relax.dpl.is_const()
+		qmean_mean = relax.dpl.is_op("relax.mean")(
+			relax.dpl.is_op("relax.dequantize")(qmean_x, qmean_x_s, qmean_x_zp)
+		)
+		qmean = relax.dpl.is_op("relax.quantize")(qmean_mean, qmean_y_s, qmean_y_zp)
+
 		# A single pattern must be used in this case because if this is
 		# splitted in two passes of relax.dpl.rewrite_call (or using
 		# relax.transform.FuseOpsByPattern with two different patterns) there
 		# are some dequantize which have out degree 2 i.e are used by more than
 		# one node after. If two patterns are used the dequantize node are
 		# removed by the first and the second one can't use it.
-		pattern = qadd | qconv2d
+		pattern = qadd | qconv2d | qmean
 
 		def rewriter(call: relax.Call, match_map: ir.Map) -> relax.Expr:
 			def tensor_zp(tensor, zp):
@@ -1280,6 +1293,19 @@ class RewriteQDQPatterns:
 				if qadd_relu in match_map:
 					res = relax.op.nn.relu(res)
 				return res
+			elif qmean in match_map:
+				# Per tensor parameters only (the lowering requantizes with a
+				# single multiplier).
+				if any(match_map[p].data.numpy().size != 1
+						for p in (qmean_x_s, qmean_x_zp, qmean_y_s, qmean_y_zp)):
+					return call
+				attrs = match_map[qmean_mean].attrs
+				axis = None if attrs.axis is None else [int(a) for a in attrs.axis]
+				return vtar_relax.op.qnn.mean(
+					match_map[qmean_x], match_map[qmean_x_s], tensor_zp(qmean_x, qmean_x_zp),
+					match_map[qmean_y_s], output_zp(qmean, qmean_y_zp),
+					axis=axis, keepdims=bool(attrs.keepdims),
+				)
 			else:
 				args = [
 					match_map[qconv2d_x], match_map[qconv2d_x_s], tensor_zp(qconv2d_x, qconv2d_x_zp),
@@ -1440,6 +1466,7 @@ _QNN_ZERO_POINT_ARGS = {
 	"relax.qnn.linear": (((0, 2), (3, 5)), 7),
 	"relax.qnn.add": (((0, 2), (3, 5)), 7),
 	"relax.qnn.avg_pool2d": (((0, 2),), 4),
+	"relax.qnn.mean": (((0, 2),), 4),
 }
 
 @relax.expr_functor.mutator
@@ -1777,7 +1804,7 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 	def visit_call_(self, call: relax.Call) -> relax.Call:
 		op_name = getattr(call.op, "name", "")
 		if op_name in ("relax.qnn.conv2d", "relax.qnn.add", "relax.qnn.linear", "relax.qnn.avg_pool2d",
-				"relax.qnn.concat"):
+				"relax.qnn.concat", "relax.qnn.mean"):
 			# The arguments may refer to variables that were re-bound by an
 			# earlier rewrite, the lowering must use the new ones.
 			call = self.builder_.normalize(
@@ -1935,6 +1962,20 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 				res,
 				reshape_if_needed(y_zp, (1, -1, 1, 1))
 			)
+		elif op_name == "relax.qnn.mean":
+			x, x_s, x_zp, y_s, y_zp = call.args
+			axis = call.attrs["axis"]
+			axis = list(range(len(x.struct_info.shape))) if axis is None else [int(a) for a in axis]
+			n = 1
+			for a in axis:
+				n *= int(list(x.struct_info.shape.values)[a])
+			# The sum is exact in int32, the division by n is in the multiplier
+			# of the requantization: round(x_s/y_s * sum(x - x_zp)/n) + y_zp.
+			res = relax.op.sum(x.astype("int32"), axis, bool(call.attrs["keepdims"]))
+			if (x_zp.data.numpy() != 0).any():
+				res -= relax.const(n * int(x_zp.data.numpy().reshape(())), "int32")
+			m = numpy.float64(x_s.data.numpy().reshape(())) / numpy.float64(y_s.data.numpy().reshape(())) / n
+			res = requantize(relax.const(numpy.float32(m)), res.astype("float32"), y_zp)
 		elif op_name == "relax.qnn.concat":
 			xs, x_ss, x_zps, y_s, y_zp = call.args
 			def requantized(x, x_s, x_zp):

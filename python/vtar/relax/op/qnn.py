@@ -466,3 +466,56 @@ def concat(
     op = ir.Op.get("relax.qnn.concat")
     args = (as_tuple(xs), as_tuple(x_scales), as_tuple(x_zero_points), y_scale, y_zero_point)
     return relax.Call(op, args, ir.make_node("ir.DictAttrs", axis=axis))
+
+def infer_struct_info_qnn_mean_op(call: relax.Call, ctx: relax.BlockBuilder) -> relax.StructInfo:
+    if len(call.args) != 5:
+        raise ValueError("relax.qnn.mean expects 5 arguments.")
+
+    x_sinfo, x_scale_sinfo, x_zp_sinfo, y_scale_sinfo, y_zp_sinfo = get_tensors_sinfo(call.args)
+
+    if not (is_float(x_scale_sinfo.dtype) and is_float(y_scale_sinfo.dtype)):
+        raise ValueError("All scales must be float tensors.")
+
+    if not is_int(x_sinfo.dtype):
+        raise ValueError("The input must be an integer tensor.")
+
+    if not (is_int(x_zp_sinfo.dtype) and is_int(y_zp_sinfo.dtype)):
+        raise ValueError("All zero points must be integer tensors.")
+
+    axis = call.attrs["axis"]
+    axis = None if axis is None else [int(a) for a in axis]
+    keepdims = bool(call.attrs["keepdims"])
+    dummy_x = relax.Var("tmp_x", relax.TensorStructInfo(x_sinfo.shape, dtype="float32")
+        if x_sinfo.shape is not None else relax.TensorStructInfo(dtype="float32", ndim=x_sinfo.ndim))
+    out_sinfo = ctx.normalize(relax.op.mean(dummy_x, axis, keepdims)).struct_info
+
+    # Like QuantizeLinear, the output has the type of its zero point.
+    if out_sinfo.shape is None:
+        return relax.TensorStructInfo(dtype=y_zp_sinfo.dtype, ndim=out_sinfo.ndim, vdevice=x_sinfo.vdevice)
+    return relax.TensorStructInfo(out_sinfo.shape, dtype=y_zp_sinfo.dtype, vdevice=x_sinfo.vdevice)
+
+ir.register_op_attr("relax.qnn.mean", "FPurity", True)
+ir.register_op_attr("relax.qnn.mean", "FInferStructInfo", infer_struct_info_qnn_mean_op)
+
+qnn_mean_op = ir.Op.get("relax.qnn.mean")
+qnn_mean_op.set_num_inputs(5)
+qnn_mean_op.add_argument("x", "Tensor", "Input tensor.")
+qnn_mean_op.add_argument("x_scale", "Tensor", "Scale of the input.")
+qnn_mean_op.add_argument("x_zero_point", "Tensor", "Zero point of the input.")
+qnn_mean_op.add_argument("y_scale", "Tensor", "Scale of the output.")
+qnn_mean_op.add_argument("y_zero_point", "Tensor", "Zero point of the output.")
+
+def mean(
+    x: relax.Expr, x_scale: relax.Expr, x_zero_point: relax.Expr,
+    y_scale: relax.Expr, y_zero_point: relax.Expr,
+    axis: int | list[int] | None = None,
+    keepdims: bool = False,
+) -> relax.Call:
+    """q(mean(d(x, x_scale, x_zero_point), axis, keepdims), y_scale, y_zero_point)
+    (ONNX ReduceMean between a DequantizeLinear and a QuantizeLinear)."""
+    if isinstance(axis, int):
+        axis = [axis]
+    op = ir.Op.get("relax.qnn.mean")
+    args = (x, x_scale, x_zero_point, y_scale, y_zero_point)
+    attrs = ir.make_node("ir.DictAttrs", axis=axis, keepdims=keepdims)
+    return relax.Call(op, args, attrs)
