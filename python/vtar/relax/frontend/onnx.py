@@ -479,6 +479,25 @@ class BatchNormalization(relax.frontend.onnx.onnx_frontend.BatchNormalization):
 			epsilon=attr.get("epsilon", 1e-05), axis=1, training=False,
 		)
 
+class Clip(relax.frontend.onnx.onnx_frontend.Clip):
+	@classmethod
+	def _impl_v11(cls, bb, inputs, attr, params):
+		# Since opset 11 min and max are inputs (upstream reads them only from
+		# opset 13, the attributes of opset 1 do not exist anymore). Relax
+		# operators instead of upstream's TE functions, which are opaque to
+		# ConvertLayout (in GraphPack a clip between VTA convolutions would be
+		# computed in NCHW, with a layout transformation before and after it).
+		res = inputs[0]
+		if len(inputs) > 1 and inputs[1] is not None:
+			res = relax.op.maximum(res, inputs[1])
+		if len(inputs) > 2 and inputs[2] is not None:
+			res = relax.op.minimum(res, inputs[2])
+		return res
+
+	@classmethod
+	def _impl_v13(cls, bb, inputs, attr, params):
+		return cls._impl_v11(bb, inputs, attr, params)
+
 class Slice(relax.frontend.onnx.onnx_frontend.Slice):
 	@classmethod
 	def _impl_v13(cls, bb, inputs, attr, params):
@@ -498,6 +517,7 @@ class Slice(relax.frontend.onnx.onnx_frontend.Slice):
 		return super()._impl_v13(bb, inputs, attr, params)
 
 convert_map = {
+	"Clip": Clip,
 	"BatchNormalization": BatchNormalization,
 	"Slice": Slice,
 	"Gather": Gather,
