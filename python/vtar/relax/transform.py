@@ -446,6 +446,139 @@ class RemoveUnnecessaryDequantizeQuantizeWrapping:
 
 		return rewriter.builder_.get()
 
+# Operators that only move elements or take their maximum: they commute with
+# quantization, which is element by element and monotone.
+_QDQ_MOVABLE = {
+	"relax.reshape", "relax.squeeze", "relax.expand_dims", "relax.flatten",
+	"relax.permute_dims", "relax.concat", "relax.nn.max_pool2d",
+}
+
+def _is_op(e: relax.Expr, *names: str) -> bool:
+	return isinstance(e, relax.Call) and isinstance(e.op, ir.Op) and e.op.name in names
+
+def _channel_axis(qdq: relax.Call) -> int:
+	"""The axis of a per channel quantize/dequantize, None if per tensor."""
+	if qdq.args[1].data.numpy().size == 1:
+		return None
+	return int(qdq.attrs.axis) % qdq.args[0].struct_info.ndim
+
+def _constant_qparams(qdq: relax.Call) -> bool:
+	return all(isinstance(p, relax.Constant) for p in qdq.args[1:])
+
+def _same_qparams(a: relax.Call, b: relax.Call) -> bool:
+	"""a and b (quantize or dequantize) have the same constant parameters."""
+	return _constant_qparams(a) and _constant_qparams(b) and ir.structural_equal(a.args[1:], b.args[1:]) and _channel_axis(a) == _channel_axis(b)
+
+def _data_args(f: relax.Call) -> List[relax.Expr]:
+	return list(f.args[0].fields) if isinstance(f.args[0], relax.Tuple) else [f.args[0]]
+
+def _with_data_args(f: relax.Call, args: List[relax.Expr]) -> relax.Call:
+	data = relax.Tuple(args) if isinstance(f.args[0], relax.Tuple) else args[0]
+	return relax.Call(f.op, [data, *f.args[1:]], f.attrs, f.sinfo_args)
+
+def _moved_axis(f: relax.Call, qdq: relax.Call, hoist: bool) -> int:
+	"""The axis of qdq once hoisted above f (or sunk below it), None if they
+	do not commute."""
+	if f.op.name == "relax.nn.max_pool2d" and (qdq.args[1].data.numpy() <= 0).any():
+		return None
+	axis = _channel_axis(qdq)
+	if axis is None:
+		# Per tensor the axis means nothing, but it is kept for CSE.
+		ndim = (_data_args(f)[0] if hoist else f).struct_info.ndim
+		return int(qdq.attrs.axis) if -ndim <= int(qdq.attrs.axis) < ndim else -1
+	if f.op.name == "relax.permute_dims":
+		ndim = f.struct_info.ndim
+		axes = [int(a) % ndim for a in f.attrs.axes] if f.attrs.axes is not None else list(range(ndim))[::-1]
+		return axes[axis] if hoist else axes.index(axis)
+	if f.op.name == "relax.concat" and axis != int(f.attrs.axis) % f.struct_info.ndim:
+		return axis
+	if f.op.name == "relax.nn.max_pool2d" and f.attrs.layout == f.attrs.out_layout \
+			and axis == f.attrs.layout.index("C"):
+		return axis
+	return None
+
+def _per_tensor_qparams(qdq: relax.Call) -> bool:
+	return _constant_qparams(qdq) and _channel_axis(qdq) is None
+
+def _is_qconcat(f: relax.Expr, value) -> bool:
+	"""f is concat(d(x1, p1), ..., d(xn, pn)) with per tensor parameters,
+	value gives the value bound to the arguments."""
+	return _is_op(f, "relax.concat") and all(_is_op(d, "relax.dequantize") and _per_tensor_qparams(d)
+		for d in map(value, _data_args(f)))
+
+@relax.expr_functor.mutator
+class _QDQPropagator(relax.PyExprMutator):
+	"""One sweep of the rewrites of PropagateQDQ."""
+	def _value(self, e: relax.Expr) -> relax.Expr:
+		return self.lookup_binding(e) if isinstance(e, relax.Var) else e
+
+	def visit_call_(self, call: relax.Call) -> relax.Expr:
+		call = super().visit_call_(call)
+		if _is_op(call, "relax.quantize"):
+			return self._hoist(call)
+		if _is_op(call, *_QDQ_MOVABLE):
+			return self._sink(call)
+		return call
+
+	def _sink(self, f: relax.Call) -> relax.Expr:
+		# F(d(x1, p), ..., d(xn, p)) -> d(F(x1, ..., xn), p), for activations
+		# (the dequantizations of constants are for RewriteQDQPatterns).
+		ds = [self._value(a) for a in _data_args(f)]
+		if not all(_is_op(d, "relax.dequantize") and not isinstance(d.args[0], relax.Constant)
+				and _same_qparams(d, ds[0]) for d in ds):
+			return f
+		axis = _moved_axis(f, ds[0], hoist=False)
+		if axis is None:
+			return f
+		moved = self.builder_.emit(_with_data_args(f, [d.args[0] for d in ds]))
+		return relax.op.dequantize(moved, *ds[0].args[1:], axis, ds[0].attrs.out_dtype)
+
+	def _hoist(self, q: relax.Call) -> relax.Expr:
+		x = self._value(q.args[0])
+		# q(d(x, p), p) -> x
+		if _is_op(x, "relax.dequantize") and _same_qparams(x, q) \
+				and x.args[0].struct_info.dtype == q.attrs.out_dtype:
+			return x.args[0]
+		# q(F(x1, ..., xn), p) -> F(q(x1, p), ..., q(xn, p)), but not
+		# q(concat(d(x1, p1), ..., d(xn, pn)), p) which is a qnn.concat.
+		if not _is_op(x, *_QDQ_MOVABLE) or not _constant_qparams(q) or _is_qconcat(x, self._value):
+			return q
+		axis = _moved_axis(x, q, hoist=True)
+		if axis is None:
+			return q
+		return _with_data_args(x, [self.builder_.emit(relax.op.quantize(a, *q.args[1:], axis, q.attrs.out_dtype))
+			for a in _data_args(x)])
+
+@ir.transform.module_pass(opt_level=0)
+class PropagateQDQ:
+	"""Turns the Q(DQ) artifacts around data movement and max pooling (e.g.
+	ShuffleNet's channel shuffle: Dequantize, Concat, Reshape, Transpose,
+	Reshape, Quantize) into primitive ones for RewriteQDQPatterns, by
+	rewriting until nothing changes:
+	    F(d(x1, p), ..., d(xn, p)) -> d(F(x1, ..., xn), p)
+	    q(F(x1, ..., xn), p)       -> F(q(x1, p), ..., q(xn, p))
+	    q(d(x, p), p)              -> x
+	with F in _QDQ_MOVABLE. Per channel parameters are moved only through a
+	transposition (which moves their axis), a concatenation along another
+	axis and a max pooling along C, and max pooling needs positive scales.
+	CSE then merges the copies made by hoisting, e.g. q(cat(d(x), d(y)), p)
+	and q(d(x), p) both give q(d(x), p)."""
+	def transform_module(self, mod: ir.IRModule, _ctx: ir.transform.PassContext) -> ir.IRModule:
+		while True:
+			rewriter = _QDQPropagator(mod)
+			for g_var, func in mod.functions_items():
+				if isinstance(func, relax.Function):
+					rewriter.builder_.update_func(g_var, relax.analysis.remove_all_unused(rewriter.visit_expr(func)))
+			new = rewriter.builder_.get()
+			if ir.structural_equal(new, mod):
+				break
+			mod = new
+		# q(d(x, p), p) -> x leaves y = x bindings, later passes (e.g. the
+		# channel padding of GraphPack) only see through calls.
+		mod = relax.transform.CanonicalizeBindings()(mod)
+		mod = relax.transform.EliminateCommonSubexpr()(mod)
+		return relax.transform.DeadCodeElimination()(mod)
+
 def to_dict(attrs: ir.Attrs) -> Dict:
 	if str(attrs).startswith('relax.attrs.QuantizeAttrs'):
 		return {'axis': attrs.axis, 'out_dtype': attrs.out_dtype}
@@ -1193,7 +1326,35 @@ class RewriteQDQPatterns:
 				new_func = relax.analysis.remove_all_unused(new_func)
 				mod.update_func(global_var, new_func)
 
-		return mod
+		# The concatenation has any number of inputs, which the patterns
+		# cannot match.
+		rewriter = _QConcatRewriter(mod)
+		for global_var, func in mod.functions_items():
+			if isinstance(func, relax.Function):
+				func = relax.analysis.remove_all_unused(rewriter.visit_expr(func))
+				rewriter.builder_.update_func(global_var, func)
+		return rewriter.builder_.get()
+
+@relax.expr_functor.mutator
+class _QConcatRewriter(relax.PyExprMutator):
+	"""q(concat(d(x1, p1), ..., d(xn, pn)), p) -> qnn.concat, per tensor."""
+	def _value(self, e: relax.Expr) -> relax.Expr:
+		return self.lookup_binding(e) if isinstance(e, relax.Var) else e
+
+	def visit_call_(self, call: relax.Call) -> relax.Expr:
+		call = super().visit_call_(call)
+		if not _is_op(call, "relax.quantize") or not _per_tensor_qparams(call):
+			return call
+		cat = self._value(call.args[0])
+		if not _is_qconcat(cat, self._value):
+			return call
+		ds = [self._value(a) for a in _data_args(cat)]
+		return vtar_relax.op.qnn.concat(
+			[d.args[0] for d in ds], [d.args[1] for d in ds],
+			[int_zero_point(d.args[2], d.args[0].struct_info.dtype) for d in ds],
+			call.args[1], int_zero_point(call.args[2], call.attrs.out_dtype),
+			axis=int(cat.attrs.axis),
+		)
 
 def clamp(data: relax.Expr, min, max) -> relax.Expr:
 	res = relax.op.minimum(data, relax.const(max))
@@ -1615,7 +1776,8 @@ def _conv2d_of_ones_numpy(call: relax.Call, x: relax.Expr, kwargs: dict):
 class LowerQNNOpsMutator(relax.PyExprMutator):
 	def visit_call_(self, call: relax.Call) -> relax.Call:
 		op_name = getattr(call.op, "name", "")
-		if op_name in ("relax.qnn.conv2d", "relax.qnn.add", "relax.qnn.linear", "relax.qnn.avg_pool2d"):
+		if op_name in ("relax.qnn.conv2d", "relax.qnn.add", "relax.qnn.linear", "relax.qnn.avg_pool2d",
+				"relax.qnn.concat"):
 			# The arguments may refer to variables that were re-bound by an
 			# earlier rewrite, the lowering must use the new ones.
 			call = self.builder_.normalize(
@@ -1773,6 +1935,17 @@ class LowerQNNOpsMutator(relax.PyExprMutator):
 				res,
 				reshape_if_needed(y_zp, (1, -1, 1, 1))
 			)
+		elif op_name == "relax.qnn.concat":
+			xs, x_ss, x_zps, y_s, y_zp = call.args
+			def requantized(x, x_s, x_zp):
+				if _same_const(x_s, y_s) and _same_const(x_zp, y_zp):
+					return x
+				res = x.astype("float32")
+				if (x_zp.data.numpy() != 0).any():
+					res -= const_astype(x_zp, "float32")
+				return requantize(relax.const(x_s.data.numpy()/y_s.data.numpy()), res, y_zp)
+			res = relax.op.concat([requantized(*a) for a in zip(xs.fields, x_ss.fields, x_zps.fields)],
+				axis=int(call.attrs["axis"]))
 
 		if res is call:
 			res = super().visit_call_(call)

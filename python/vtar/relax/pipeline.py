@@ -192,6 +192,9 @@ def vtar_qnn_pipeline(rescale: bool = False) -> tvm.transform.Pass:
 	return tvm.transform.Sequential([
 		# Frontend: remove Q(DQ) artifacts and lower the QNN ops to
 		# integer-arithmetic-only.
+		# The Q(DQ) around data movement (e.g. ShuffleNet's channel shuffle)
+		# moved until they become primitive patterns.
+		vtar.relax.transform.PropagateQDQ(),
 		vtar.relax.transform.RewriteQDQPatterns(),
 		# Re-scale makes the multipliers of the additions powers of two (by
 		# changing the scales of the convolutions around them), it must come

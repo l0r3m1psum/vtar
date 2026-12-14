@@ -1370,6 +1370,55 @@ def test_graphpack_tuple_get_item():
     mod = vtar.relax.transform.GraphPack()(bb.get())
     assert relax.analysis.well_formed(mod)
 
+def test_propagate_qdq():
+    # y = cat(inv(d(x1, p1)), inv(d(x2, p2))), y1 = inv(y), y2 = q(y1, p1),
+    # y3 = q(inv(y1), p1) with every inv invariant to quantization: the
+    # quantizations are hoisted and the dequantizations sunk to a single
+    # quantized concatenation.
+    # Outside of the functions to be inlined, like the frontend does.
+    s1, z1 = R.const(0.03, "float32"), R.const(3.0, "float16")
+    s2, z2 = R.const(0.017, "float32"), R.const(130.0, "float16")
+    z1_int, z2_int = R.const(3, "uint8"), R.const(130, "uint8")
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(x1: R.Tensor((1, 6, 6, 4), "uint8"), x2: R.Tensor((1, 4, 36), "uint8")):
+            with R.dataflow():
+                a = R.permute_dims(R.dequantize(x1, s1, z1, axis=1), [0, 3, 1, 2])
+                b = R.reshape(R.dequantize(x2, s2, z2, axis=1), (1, 4, 6, 6))
+                y = R.concat((a, b), axis=1)
+                y1 = R.nn.max_pool2d(y, pool_size=3, padding=1)
+                y2 = R.quantize(y1, s1, z1, axis=1, out_dtype="uint8")
+                y3 = R.quantize(R.reshape(y1, (1, 2, 4, 36)), s1, z1, axis=1, out_dtype="uint8")
+                R.output(y2, y3)
+            return (y2, y3)
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(x1: R.Tensor((1, 6, 6, 4), "uint8"), x2: R.Tensor((1, 4, 36), "uint8")):
+            with R.dataflow():
+                a = R.permute_dims(x1, [0, 3, 1, 2])
+                b = R.reshape(x2, (1, 4, 6, 6))
+                y = R.qnn.concat((a, b), (s1, s2), (z1_int, z2_int), s1, z1_int, axis=1)
+                y2 = R.nn.max_pool2d(y, pool_size=3, padding=1)
+                y3 = R.reshape(y2, (1, 2, 4, 36))
+                R.output(y2, y3)
+            return (y2, y3)
+
+    new = tvm.transform.Sequential([
+        vtar.relax.transform.PropagateQDQ(),
+        vtar.relax.transform.RewriteQDQPatterns(),
+    ])(Module)
+    tvm.ir.assert_structural_equal(new, Expected)
+
+    data = [rng.integers(0, 256, shape, dtype="uint8") for shape in [(1, 6, 6, 4), (1, 4, 36)]]
+    def run(m):
+        vm = relax.VirtualMachine(tvm.compile(relax.get_pipeline("vtar_zero")(m)), tvm.cpu())
+        return [r.numpy() for r in vm["main"](*map(tvm.runtime.tensor, data))]
+    for a, b in zip(run(vtar.relax.transform.LowerQNNOps()(new)), run(Module)):
+        numpy.testing.assert_equal(a, b)
+
 @pytest.mark.parametrize("transposed", [False, True])
 def test_linear_to_conv2d(transposed):
     # The fully connected layers (QLinearMatMul, and QGemm with transB, i.e.

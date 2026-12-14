@@ -426,3 +426,43 @@ def linear(
     if B is not None:
         args.append(B)
     return relax.Call(op, tuple(args))
+
+def infer_struct_info_qnn_concat_op(call: relax.Call, ctx: relax.BlockBuilder) -> relax.StructInfo:
+    if len(call.args) != 5:
+        raise ValueError("relax.qnn.concat expects 5 arguments.")
+    xs, x_scales, x_zps, y_scale, y_zp = call.args
+    if not (len(xs.fields) == len(x_scales.fields) == len(x_zps.fields)):
+        raise ValueError("relax.qnn.concat expects a scale and a zero point for each input.")
+    x_sinfos = get_tensors_sinfo(xs.fields)
+    if not all(is_int(s.dtype) for s in x_sinfos):
+        raise ValueError("The inputs must be integer tensors.")
+    if not all(is_float(s.struct_info.dtype) for s in (*x_scales.fields, y_scale)):
+        raise ValueError("All scales must be float tensors.")
+    if not all(is_int(z.struct_info.dtype) for z in (*x_zps.fields, y_zp)):
+        raise ValueError("All zero points must be integer tensors.")
+    dummies = [relax.Var("tmp_x", relax.TensorStructInfo(s.shape, dtype="float32")) for s in x_sinfos]
+    out_shape = ctx.normalize(relax.op.concat(dummies, axis=int(call.attrs["axis"]))).struct_info.shape
+    # Like ONNX QLinearConcat, the output has the type of its zero point.
+    return relax.TensorStructInfo(out_shape, dtype=y_zp.struct_info.dtype, vdevice=x_sinfos[0].vdevice)
+
+ir.register_op_attr("relax.qnn.concat", "FPurity", True)
+ir.register_op_attr("relax.qnn.concat", "FInferStructInfo", infer_struct_info_qnn_concat_op)
+
+qnn_concat_op = ir.Op.get("relax.qnn.concat")
+qnn_concat_op.set_num_inputs(5)
+qnn_concat_op.add_argument("xs", "Tuple", "Input tensors.")
+qnn_concat_op.add_argument("x_scales", "Tuple", "Scales of the inputs.")
+qnn_concat_op.add_argument("x_zero_points", "Tuple", "Zero points of the inputs.")
+qnn_concat_op.add_argument("y_scale", "Tensor", "Scale of the output.")
+qnn_concat_op.add_argument("y_zero_point", "Tensor", "Zero point of the output.")
+
+def concat(
+    xs: list[relax.Expr], x_scales: list[relax.Expr], x_zero_points: list[relax.Expr],
+    y_scale: relax.Expr, y_zero_point: relax.Expr,
+    axis: int = 0,
+) -> relax.Call:
+    def as_tuple(e):
+        return e if isinstance(e, relax.Tuple) else relax.Tuple(e)
+    op = ir.Op.get("relax.qnn.concat")
+    args = (as_tuple(xs), as_tuple(x_scales), as_tuple(x_zero_points), y_scale, y_zero_point)
+    return relax.Call(op, args, ir.make_node("ir.DictAttrs", axis=axis))
