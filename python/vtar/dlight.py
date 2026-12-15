@@ -382,6 +382,14 @@ def choose_conv2d_tiles(
             for w in _divisors(j_ext):
                 if h * w > max_hw:
                     continue
+                # The GEMM uops iterate the tile columns innermost, inside the
+                # kernel loops: with fewer than 3 columns consecutive uops
+                # accumulate in the same entry, which the GEMM pipeline does
+                # not allow (the runtime's VerifyDep check fails). E.g.
+                # ZFNet's 7x7 109x109 convolution, whose only fitting tile with
+                # 2 virtual threads is 1x1 (109 is prime).
+                if kh * kw > 1 and w < 3:
+                    continue
                 if h * w * oc + n_alu * oc > acc_depth:
                     continue
                 inp = ((h - 1) * stride_h + kh) * ((w - 1) * stride_w + kw)
@@ -505,8 +513,9 @@ class Conv2DPrime(VTAScheduleRule):
                 raise
             # No tiling splits the output channels between the threads, e.g.
             # an odd number of channel blocks (the 1000 classes of DenseNet's
-            # last 1x1 convolution, padded to 63 blocks): no virtual threads
-            # for this convolution.
+            # last 1x1 convolution, padded to 63 blocks), or the input tile of
+            # each thread does not fit (ZFNet's first convolution): no virtual
+            # threads for this convolution.
             v_threads = 1
             oc_block, h_block, w_block = choose_conv2d_tiles(
                 env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,

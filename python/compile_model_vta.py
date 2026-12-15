@@ -61,7 +61,9 @@ def main() -> None:
     mod = vtar.relax.pipeline.vtar_qnn_pipeline(args.rescale)(mod)
     if args.dump:
         pathlib.Path(str(args.dump) + ".pre.py").write_text(mod.script())
-    mod = vtar.relax.vtar_actual_pipeline()(mod)
+    # Some passes take the target from the context (SSD fails without it).
+    with target:
+        mod = vtar.relax.vtar_actual_pipeline()(mod)
     if args.dump:
         pathlib.Path(str(args.dump) + ".post.py").write_text(mod.script())
     if args.show:
