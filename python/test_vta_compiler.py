@@ -586,6 +586,26 @@ def test_shift_bidirectional():
     C_np = numpy.where(B_np >= 0,  A_np >> B_np, A_np << -B_np).astype("int8")
     numpy.testing.assert_equal(C.numpy(), C_np)
 
+def test_alu_imm_not_in_place():
+    # A is loaded once and used twice, so A * 3 cannot be computed in place:
+    # the ALU computes dst = dst op imm ignoring the source, and the lowering
+    # must refuse it instead of multiplying whatever is in the destination.
+    shape = (1, 64, env.BATCH, env.BLOCK_OUT)
+    A = te.placeholder(shape, name="A", dtype=env.acc_dtype)
+    B = te.compute(shape, lambda *i: A(*i) * 3, "B")
+    C = te.compute(shape, lambda *i: B(*i) + A(*i), "C")
+    D = te.compute(shape, lambda *i: C(*i).astype(env.out_dtype), "D")
+    sch = tir.Schedule(te.create_prim_func([A, D]))
+    B_block, C_block = sch.get_block("B"), sch.get_block("C")
+    A_cache = sch.cache_read(B_block, 0, env.acc_scope) # Shared by B and C.
+    sch.annotate(sch.get_loops(A_cache)[0], env.dma_copy, True)
+    for block in (B_block, C_block):
+        sch.set_scope(block, 0, env.acc_scope)
+        sch.annotate(sch.get_loops(block)[0], env.alu, True)
+    sch.annotate(sch.get_loops(sch.get_block("D"))[0], env.dma_copy, True)
+    with pytest.raises(Exception, match="not in place"):
+        tir.build(sch.mod, target, vtar.tir.get_vtar_tir_transform())
+
 def test_dlight_conv2d():
     N, C, H, W = 1, 256, 14, 14
     O, R, S = 256, 3, 3

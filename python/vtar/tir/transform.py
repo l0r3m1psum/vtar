@@ -1175,6 +1175,16 @@ def do_inject_alu_intin_transform(stmt: tir.Stmt) -> tir.Stmt | None:
             src_coeff = tvm.arith.detect_linear_equation(rhs.indices[0], indices)
             use_imm = True
             imm_val = lhs
+        # With an immediate the ALU computes dst = dst op imm and ignores the
+        # source, so the tensor operand must be the destination itself (same
+        # index, not just the same unified buffer). Otherwise, e.g.
+        #   B[2048] = B[1024] << 16
+        # (StorageRewrite cannot compute in place a value that is still used
+        # later) would silently become B[2048] = B[2048] << 16.
+        if use_imm and not (len(src_coeff) == len(dst_coeff) and all(
+                tvm.ir.structural_equal(s, d) for s, d in zip(src_coeff, dst_coeff))):
+            raise ValueError("The ALU operation with an immediate is not in "
+                "place (its operand is still used later?): %s" % stmt)
         if imm_val is None:
             imm_val = 0
             if not (lhs.buffer.data.same_as(dst_var) and rhs.buffer.data.same_as(dst_var)):
@@ -1191,7 +1201,9 @@ def do_inject_alu_intin_transform(stmt: tir.Stmt) -> tir.Stmt | None:
                     rhs_equal = False
             # Make sure at least one of the source is identical to the
             # destination (in-place computation)
-            assert lhs_equal or rhs_equal
+            if not (lhs_equal or rhs_equal):
+                raise ValueError("The ALU operation is not in place (both "
+                    "operands are still used later?): %s" % stmt)
             # Assign the source coefficients
             if lhs_equal:
                 src_coeff = src_rhs_coeff
