@@ -632,3 +632,72 @@ class Conv2DPrime(VTAScheduleRule):
             producer_rvs = sch.get_producers(producer_rvs[0])
 
         return sch
+
+
+def _is_elementwise_or_broadcast(block: tir.Block) -> bool:
+    """Every buffer is accessed at the iteration point of the block, or
+    broadcast along some axes (e.g. per channel scales): the loops can be fused
+    and vectorized with contiguous accesses. Not a padding or a layout
+    transformation, which become gathers and conditional loads (slower than
+    the unscheduled code)."""
+    iters = [iv.var for iv in block.iter_vars]
+    for region in list(block.reads) + list(block.writes):
+        # Each index is an iteration variable, in the order of the block
+        # (contiguous along the innermost one), or a constant (a broadcast or a
+        # scalar). Not an expression like i - 3 (padding) or i * 16 + j
+        # (layout transformation).
+        used = []
+        for dom in region.region:
+            if not (isinstance(dom.extent, tir.IntImm) and dom.extent.value == 1):
+                return False
+            if isinstance(dom.min, tir.Var):
+                used.append(next((k for k, v in enumerate(iters) if v.same_as(dom.min)), -1))
+            elif not isinstance(dom.min, tir.IntImm):
+                return False
+        if -1 in used or used != sorted(used):
+            return False
+    return True
+
+class CPUInjective(dl.ScheduleRule):
+    """A simple schedule for the element-wise functions left to the CPU (e.g.
+    the residual additions requantized with floating point multipliers, which
+    took half of the time of ResNet50 unscheduled): the blocks are inlined in
+    the last one, whose loops are fused, run in parallel on the cores in chunks
+    and vectorized inside a chunk. Must come after Conv2DPrime (the functions
+    for VTA are its convolutions only)."""
+
+    VECTOR = 16
+
+    def apply(
+        self,
+        func: tir.PrimFunc,
+        target: tvm.target.Target,
+        tunable: bool,
+    ) -> Union[None, tir.Schedule, List[tir.Schedule]]:
+        if not (isinstance(func.body, tir.BlockRealize) and func.body.block.name_hint == "root"):
+            return None
+        sch = tir.Schedule(func)
+        blocks = dl.analysis.normalize_prim_func(sch)
+        if not blocks or not all(b.is_injective() and _is_elementwise_or_broadcast(sch.get(b.block_rv)) for b in blocks):
+            return None
+        for b in reversed(blocks[:-1]):
+            try:
+                sch.compute_inline(b.block_rv)
+            except tvm.tir.ScheduleError:
+                return None
+        last = blocks[-1].block_rv
+        loops = sch.get_loops(last)
+        if not loops:
+            return None
+        fused = sch.fuse(*loops) if len(loops) > 1 else loops[0]
+        extent = sch.get(fused).extent
+        if not isinstance(extent, tir.IntImm):
+            return None
+        n = int(extent)
+        # Exact splits only: a predicate would prevent the vectorization.
+        vector = self.VECTOR if n % self.VECTOR == 0 else 1
+        if vector > 1:
+            fused, inner = sch.split(fused, [n // vector, vector])
+            sch.vectorize(inner)
+        sch.parallel(fused)
+        return sch

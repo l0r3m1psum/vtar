@@ -160,7 +160,7 @@ class QGemm(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 		transA = attr.get('transA', 0)
 		transB = attr.get('transB', 0)
 
-		assert inputs[0].args[0].struct_info.ndim == inputs[3].struct_info.ndim
+		assert len(relax.get_shape_of(inputs[0])) == 2
 		assert inputs[3].struct_info.ndim == 2
 
 		A   = inputs[0]
@@ -360,6 +360,27 @@ class QLinearAveragePool(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 
 		return res
 
+class QLinearSoftmax(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
+	@classmethod
+	def _impl_v1(cls: type, bb: relax.BlockBuilder, inputs: relax.frontend.onnx.onnx_frontend.onnx_input, attr: dict, params: List[Dict[str, relax.Var]]) -> relax.Expr:
+		# https://github.com/microsoft/onnxruntime/blob/6ee4ea3b05423aaa3ecd3698a56b83eb45f4b2ad/docs/ContribOperators.md#com.microsoft.QLinearSoftmax
+		# Not linear (and usually the last operator): the softmax in floating
+		# point between a dequantization and a quantization.
+		x = inputs[0]
+		x_s = get_constant(inputs[1], params)
+		x_z = get_constant(inputs[2], params) if inputs[2] is not None else None
+		y_s = get_constant(inputs[3], params)
+		y_z = get_constant(inputs[4], params) if inputs[4] is not None else None
+		ndim = len(relax.get_shape_of(x))
+		axis = attr.get("axis", -1) % ndim
+		# Before opset 13 the softmax is over all the axes from axis on, the
+		# same only when axis is the last one.
+		if attr.get("opset", 13) < 13 and axis != ndim - 1:
+			raise NotImplementedError("QLinearSoftmax with opset < 13 and axis %d of %d" % (axis, ndim))
+		res = relax.op.dequantize(x, x_s, qdq_zero_point(x_z))
+		res = relax.op.nn.softmax(res, axis)
+		return relax.op.quantize(res, y_s, qdq_zero_point(y_z), out_dtype=quantized_dtype(y_z))
+
 class QLinearLeakyRelu(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
 	def _impl_v1(cls: type, bb: relax.BlockBuilder, inputs: relax.frontend.onnx.onnx_frontend.onnx_input, attr: dict, params: List[Dict[str, relax.Var]]) -> relax.Expr:
@@ -535,6 +556,7 @@ convert_map = {
 	"QLinearConcat": QLinearConcat,
 	"QLinearLeakyRelu": QLinearLeakyRelu,
 	"QLinearMul": QLinearMul,
+	"QLinearSoftmax": QLinearSoftmax,
 }
 
 def from_onnx(

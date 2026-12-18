@@ -32,6 +32,9 @@ def get_vtar_tir_transform() -> tvm.ir.transform.Pass:
         # ALU operations can be made in-place (required by VTA), after the
         # injection the buffer of the other thread is still alive.
         transform.SimplifyBidiShift,
+        # The vectorized loops of dlight.CPUInjective (StorageRewrite wants
+        # them lowered).
+        tvm.tir.transform.VectorizeLoop(),
         tvm.tir.transform.StorageRewrite(),
         # Virtual threads are injected after the coproc scopes and their
         # dependency tokens have been created (like in the old TVM, where
@@ -68,6 +71,8 @@ def get_actual_pipeline(v_threads: int = 1):
         _force_narrow_index_to_int32,
         tvm.dlight.ApplyDefaultSchedule(
             dlight.Conv2DPrime(v_threads),
+            # The functions left to the CPU.
+            dlight.CPUInjective(),
         ),
         transform.FixSelectCondition,
         get_vtar_tir_transform(),
