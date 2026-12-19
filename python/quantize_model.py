@@ -76,14 +76,18 @@ def make_dynamic_batch(
             # node.input[1] is expected to be a reshape
             if init.name != node.input[1]:
                 continue
+            # A shape with a -1 already (e.g. [1, -1, 28, 28] in the channel
+            # shuffle of ShuffleNet) cannot have another one: 0 copies the
+            # batch from the first dimension of the input instead.
+            batch = 0 if -1 in onnx.numpy_helper.to_array(init).tolist()[1:] else -1
             # Shape is stored as a list of ints
             if len(init.int64_data) > 0:
                 # This overwrites bias nodes' reshape shape but should be fine
-                init.int64_data[0] = -1
+                init.int64_data[0] = batch
             # Shape is stored as bytes
             elif len(init.raw_data) > 0:
                 shape = bytearray(init.raw_data)
-                struct.pack_into('q', shape, 0, -1)
+                struct.pack_into('q', shape, 0, batch)
                 init.raw_data = bytes(shape)
 
     # Replace export_batch_size with -1 in Constant node attributes
@@ -352,7 +356,7 @@ def try_fuse_conv_or_gemm(
             "QGemm",
             inputs=inputs,
             outputs=[q_node.output[0]],
-            name=conv_node.name + "_fused",
+            name=(conv_node.name or conv_node.output[0]) + "_fused",
             domain="com.microsoft",
             **{attr.name: onnx.helper.get_attribute_value(attr) for attr in conv_node.attribute if attr.name != "beta"}
         )
@@ -361,28 +365,28 @@ def try_fuse_conv_or_gemm(
             "QLinearConv",
             inputs=inputs,
             outputs=[q_node.output[0]],
-            name=conv_node.name + "_fused",
+            name=(conv_node.name or conv_node.output[0]) + "_fused",
             **{attr.name: onnx.helper.get_attribute_value(attr) for attr in conv_node.attribute}
         )
     nodes_to_add.append(qlinear_node)
 
     # Now we can mark for removal the nodes we have fused.
 
-    nodes_to_remove.add(conv_node.name)
-    nodes_to_remove.add(q_node.name)
+    nodes_to_remove.add(conv_node.output[0])
+    nodes_to_remove.add(q_node.output[0])
 
     usage_count[dq_x_node.output[0]] -= 1
     if usage_count[dq_x_node.output[0]] == 0:
-        nodes_to_remove.add(dq_x_node.name)
+        nodes_to_remove.add(dq_x_node.output[0])
 
     usage_count[dq_w_node.output[0]] -= 1
     if usage_count[dq_w_node.output[0]] == 0:
-        nodes_to_remove.add(dq_w_node.name)
+        nodes_to_remove.add(dq_w_node.output[0])
 
     if len(conv_node.input) > 2:
         usage_count[dq_b_node.output[0]] -= 1
         if usage_count[dq_b_node.output[0]] == 0:
-            nodes_to_remove.add(dq_b_node.name)
+            nodes_to_remove.add(dq_b_node.output[0])
 
 def try_fuse_add(
     node: onnx.NodeProto,
@@ -430,7 +434,7 @@ def try_fuse_add(
         "QLinearAdd",
         inputs=inputs,
         outputs=[q_node.output[0]],
-        name=add_node.name + "_fused",
+        name=(add_node.name or add_node.output[0]) + "_fused",
         domain="com.microsoft",
         **{attr.name: onnx.helper.get_attribute_value(attr) for attr in add_node.attribute}
     )
@@ -438,16 +442,16 @@ def try_fuse_add(
 
     # Now we can mark for removal the nodes we have fused.
 
-    nodes_to_remove.add(add_node.name)
-    nodes_to_remove.add(q_node.name)
+    nodes_to_remove.add(add_node.output[0])
+    nodes_to_remove.add(q_node.output[0])
 
     usage_count[dq_a_node.output[0]] -= 1
     if usage_count[dq_a_node.output[0]] == 0:
-        nodes_to_remove.add(dq_a_node.name)
+        nodes_to_remove.add(dq_a_node.output[0])
 
     usage_count[dq_b_node.output[0]] -= 1
     if usage_count[dq_b_node.output[0]] == 0:
-        nodes_to_remove.add(dq_b_node.name)
+        nodes_to_remove.add(dq_b_node.output[0])
 
 def fuse_qoperators(model: onnx.ModelProto) -> onnx.ModelProto:
     """
@@ -498,7 +502,7 @@ def fuse_qoperators(model: onnx.ModelProto) -> onnx.ModelProto:
 
     new_model = copy.deepcopy(model)
 
-    new_node_list = [node for node in graph.node if node.name not in nodes_to_remove]
+    new_node_list = [node for node in graph.node if node.output[0] not in nodes_to_remove]
     new_node_list.extend(nodes_to_add)
 
     new_initializer_list = [initializer for initializer in graph.initializer if initializer.name not in initializer_to_remove]
@@ -549,6 +553,11 @@ def fuse_qoperators(model: onnx.ModelProto) -> onnx.ModelProto:
 
     return new_model
 
+def rgb01_to_bgr255(x: torch.Tensor) -> torch.Tensor:
+    """A CHW RGB image in [0, 1] as BGR in [0, 255] (a function, not a lambda:
+    the DataLoader workers pickle the transforms)."""
+    return x.flip(0) * 255
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Quantizes a ONNX model with a given dataset."
@@ -568,6 +577,14 @@ def main() -> None:
     parser.add_argument(
         "-t", "--type", help="The type of quantization to use.", required=True, type=str
     )
+    parser.add_argument(
+        "--normalize", choices=("torch", "caffe_bgr"), default="torch",
+        help="Input normalization: torchvision's, or Caffe's BGR minus the mean (GoogLeNet from the ONNX zoo)."
+    )
+    parser.add_argument(
+        "--activations", choices=("symmetric", "asymmetric"), default="symmetric",
+        help="Quantization of the activations (the weights are always symmetric)."
+    )
     # TODO: batch size
     NUM_WORKERS = 4
     BATCH_SIZE = 64
@@ -576,12 +593,26 @@ def main() -> None:
 
     imagenet_rgb_mean = (0.485, 0.456, 0.406)
     imagenet_rgb_std = (0.229, 0.224, 0.225)
+    if args.normalize == "torch":
+        normalize = torchvision.transforms.Normalize(imagenet_rgb_mean, imagenet_rgb_std)
+    else:
+        # RGB in [0, 1] to BGR in [0, 255] minus the mean.
+        caffe_bgr_mean = (103.939, 116.779, 123.68)
+        normalize = torchvision.transforms.Compose([
+            torchvision.transforms.Lambda(rgb01_to_bgr255),
+            torchvision.transforms.Normalize(caffe_bgr_mean, (1, 1, 1)),
+        ])
     imagenet_transform = torchvision.transforms.Compose([
         torchvision.transforms.Resize(256),
         torchvision.transforms.CenterCrop(224),
         torchvision.transforms.ToTensor(),
-        torchvision.transforms.Normalize(imagenet_rgb_mean, imagenet_rgb_std),
+        normalize,
     ])
+    extra_options = {
+        "ActivationSymmetric": args.activations == "symmetric",
+        "WeightSymmetric": True,
+        "QDQKeepRemovableActivations": False,
+    }
 
     dataset = torchvision.datasets.ImageFolder(
         args.dataset, transform=imagenet_transform
@@ -622,13 +653,12 @@ def main() -> None:
         _ = onnxruntime.InferenceSession(model_pre_proc, sess_options)
 
         make_dynamic_batch(model_optimized, model_optimized)
-        # TODO: put this in the eval_models.py file together with creating a Python file of shared files.
-        make_dynamic_batch(args.model, args.model)
 
         if args.type == "axis":
+            model_qdq = tmp_dir_path / "model_qdq.onnx"
             quantize_static(
                 model_input=model_optimized,
-                model_output=args.output,
+                model_output=model_qdq,
                 calibration_data_reader=MyCalibrationDataReader(dataloader, input_name),
                 quant_format=QuantFormat.QDQ,
                 op_types_to_quantize=None,
@@ -641,15 +671,11 @@ def main() -> None:
                 use_external_data_format=False,
                 calibrate_method=CalibrationMethod.MinMax,
                 calibration_providers=None,
-                extra_options={
-                    "ActivationSymmetric": True,
-                    "WeightSymmetric": True,
-                    "QDQKeepRemovableActivations": False,
-                },
+                extra_options=extra_options,
             )
-            m = onnx.load("build/resnet18_int8_per_channel_qdq.onnx")
+            m = onnx.load(model_qdq)
             m = fuse_qoperators(m)
-            onnx.save(m, "build/resnet18_int8_per_channel.onnx")
+            onnx.save(m, args.output)
         elif args.type == "tensor":
             quantize_static(
                 model_input=model_optimized,
@@ -666,11 +692,7 @@ def main() -> None:
                 use_external_data_format=False,
                 calibrate_method=CalibrationMethod.MinMax,
                 calibration_providers=None,
-                extra_options={
-                    "ActivationSymmetric": True,
-                    "WeightSymmetric": True,
-                    "QDQKeepRemovableActivations": False,
-                },
+                extra_options=extra_options,
             )
         elif args.type == "network":
             quantize_relay_for_vta(
@@ -679,6 +701,17 @@ def main() -> None:
                 MyCalibrationDataReader(dataloader, input_name),
                 QuantFormat.QOperator,
             )
+
+    # The model saved by the onnxruntime optimizer imports every domain it
+    # knows, some at versions that older onnxruntime releases refuse (e.g.
+    # ai.onnx.ml 5 in onnxruntime 1.16, the last one for Python 3.8 on the
+    # board): only the domains used are kept.
+    m = onnx.load(args.output)
+    used = {n.domain for n in m.graph.node} | {""}
+    kept = [o for o in m.opset_import if o.domain in used]
+    del m.opset_import[:]
+    m.opset_import.extend(kept)
+    onnx.save(m, args.output)
 
 if __name__ == '__main__':
     main()
