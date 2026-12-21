@@ -277,25 +277,16 @@ class QLinearConcat(relax.frontend.onnx.onnx_frontend.OnnxOpConverter):
 	@classmethod
 	def _impl_v1(cls: type, bb: relax.BlockBuilder, inputs: relax.frontend.onnx.onnx_frontend.onnx_input, attr: dict, params: List[Dict[str, relax.Var]]) -> relax.Expr:
 		# https://github.com/microsoft/onnxruntime/blob/6ee4ea3b05423aaa3ecd3698a56b83eb45f4b2ad/docs/ContribOperators.md#com.microsoft.QLinearConcat
-		y_s = get_constant(inputs[0], params).data.numpy()
+		# The same qnn.concat as DequantizeLinear, Concat, QuantizeLinear: each
+		# input is requantized to the output parameters on its own (or kept as
+		# it is when it already has them) and the concatenation is done on the
+		# quantized tensors, 4 times smaller than float32 ones.
+		y_s = get_constant(inputs[0], params)
 		y_z = get_constant(inputs[1], params)
 		xs = [get_constant(input, params) for i, input in enumerate(inputs[2:]) if i % 3 == 0]
-		xs_s = [get_constant(input, params).data.numpy() for i, input in enumerate(inputs[2:]) if i % 3 == 1]
+		xs_s = [get_constant(input, params) for i, input in enumerate(inputs[2:]) if i % 3 == 1]
 		xs_z = [get_constant(input, params) for i, input in enumerate(inputs[2:]) if i % 3 == 2]
-
-		axis = attr['axis']
-		# Scales and zero_zeropoint needs to be rasheped based on the axis?
-
-		Ms = [relax.const(x_s/y_s) for x_s in xs_s]
-
-		res = relax.op.concat(
-			[M*(x.astype("int32") - const_astype(x_z, "int32")).astype("float32")
-			for M, x, x_z in zip(Ms, xs, xs_z)],
-			axis
-		)
-
-		res = requantize(relax.const(1.0), res, y_z)
-		return res
+		return vtar_relax.op.qnn.concat(xs, xs_s, xs_z, y_s, y_z, axis=attr["axis"])
 
 # Single Argument Operators ####################################################
 

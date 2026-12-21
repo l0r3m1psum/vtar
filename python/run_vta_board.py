@@ -121,9 +121,12 @@ def run_convs(args) -> None:
             p12 = power[:, 2] if power.size else numpy.array([numpy.nan])
             times = numpy.array(t.results) * 1e3 # ms
             energy = p12.mean() * times # W * ms = mJ
-            row += [times.mean(), times.std(), energy.mean(), p12.std() * times.mean()]
-            print("%-24s time %8.3f +- %.3f ms  energy %8.3f mJ  (%d power samples)" % (
-                name, times.mean(), times.std(), energy.mean(), len(p12)), flush=True)
+            # The power samples cover all the runs, so the spread of the
+            # energy is the one of the power times the mean time.
+            energy_std = p12.std() * times.mean()
+            row += [times.mean(), times.std(), energy.mean(), energy_std]
+            print("%-24s time %8.3f +- %.3f ms  energy %8.3f +- %.3f mJ  (%d power samples)" % (
+                name, times.mean(), times.std(), energy.mean(), energy_std, len(p12)), flush=True)
         rows.append(row)
     out = BUILD / ("vta_convs_zcu104%s.csv" % args.suffix)
     with open(out, "w", newline="") as f:

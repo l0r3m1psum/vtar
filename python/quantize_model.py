@@ -677,12 +677,18 @@ def main() -> None:
             m = fuse_qoperators(m)
             onnx.save(m, args.output)
         elif args.type == "tensor":
+            # The Softmax stays in floating point: the int8 QLinearSoftmax of
+            # onnxruntime 1.23 wraps probabilities >= ~0.998 around to 0
+            # (128 instead of 127), which costs GoogLeNet 14 points of top-1.
+            # Fixed in onnxruntime 1.29.0
+            # (https://github.com/microsoft/onnxruntime/issues/29727), but the
+            # board has onnxruntime 1.16 (the last one for its Python 3.8).
             quantize_static(
                 model_input=model_optimized,
                 model_output=args.output,
                 calibration_data_reader=MyCalibrationDataReader(dataloader, input_name),
                 quant_format=QuantFormat.QOperator,
-                op_types_to_quantize=None,
+                op_types_to_quantize=[op for op in QLinearOpsRegistry if op != "Softmax"],
                 per_channel=False,
                 reduce_range=False,
                 activation_type=QuantType.QInt8,
