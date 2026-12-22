@@ -28,7 +28,30 @@ def customize_legalize_conv2d(bb: relax.BlockBuilder, call: relax.Call) -> relax
 	out_layout = call.attrs.out_layout
 	groups = int(call.attrs.groups)
 
-	if groups != 1:
+	if groups != 1 and re.match("^NCHW1n\\d+c$", layout) and re.match("^OIHW\\d+o$", kernel_layout):
+		# The depthwise convolutions packed by GraphPack (_pack_depthwise),
+		# computed in the packed layout on the CPU: the channels of a block
+		# are contiguous in the input, the weights and the output.
+		def depthwise_conv2d_nchwc(data, kernel):
+			pt, pl, pb, pr = topi.nn.get_pad_tuple(padding, (kernel.shape[2], kernel.shape[3]))
+			if pt or pl or pb or pr:
+				data = topi.nn.pad(data, [0, 0, pt, pl, 0, 0], [0, 0, pb, pr, 0, 0])
+			n, cb, h, w, bn, bc = data.shape
+			_, _, kh, kw, _ = kernel.shape
+			(sh, sw), (dh, dw) = strides, dilation
+			oh = (h - (kh - 1) * dh - 1) // sh + 1
+			ow = (w - (kw - 1) * dw - 1) // sw + 1
+			ry = tvm.te.reduce_axis((0, kh), name="ry")
+			rx = tvm.te.reduce_axis((0, kw), name="rx")
+			return tvm.te.compute(
+				(n, cb, oh, ow, bn, bc),
+				lambda i, c, y, x, b, k: tvm.te.sum(
+					data[i, c, y * sh + ry * dh, x * sw + rx * dw, b, k].astype(out_dtype)
+					* kernel[c, 0, ry, rx, k].astype(out_dtype),
+					axis=[ry, rx]),
+				name="depthwise_conv2d_nchwc")
+		res = bb.call_te(depthwise_conv2d_nchwc, data, kernel, primfunc_name_hint="depthwise_conv2d")
+	elif groups != 1:
 		# Grouped and depthwise convolutions (VTA does not run them). GraphPack
 		# packs them like the others (e.g. CaffeNet), they are unpacked to
 		# NCHW for the computation.

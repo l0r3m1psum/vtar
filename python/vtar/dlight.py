@@ -411,6 +411,19 @@ def choose_conv2d_tiles(
         raise ValueError("No tiling of the conv2d fits in the SRAM")
     return best[1]
 
+def choose_ic_block(
+    env, k_o_ext: int, oc: int, h: int, w: int, kh: int, kw: int,
+    stride_h: int, stride_w: int, v_threads: int,
+) -> int:
+    """The largest number of input channel blocks (a divisor of k_o_ext)
+    whose input and weight tiles fit in the SRAM, for the tiles chosen by
+    choose_conv2d_tiles (oc are the output blocks of all the threads)."""
+    inp_depth = env.INP_BUFF_SIZE // (env.BATCH * env.BLOCK_IN * env.INP_WIDTH // 8)
+    wgt_depth = env.WGT_BUFF_SIZE // (env.BLOCK_OUT * env.BLOCK_IN * env.WGT_WIDTH // 8)
+    inp = ((h - 1) * stride_h + kh) * ((w - 1) * stride_w + kw)
+    return max(ic for ic in _divisors(k_o_ext)
+        if inp * ic * v_threads <= inp_depth and oc * kh * kw * ic <= wgt_depth)
+
 # Modeled after https://github.com/apache/tvm/blob/v0.23.0/python/tvm/dlight/adreno/convolution.py
 class Conv2DPrime(VTAScheduleRule):
     def __init__(self, v_threads: int = 1) -> None:
@@ -499,7 +512,9 @@ class Conv2DPrime(VTAScheduleRule):
         # The tiles are chosen to divide the loops (otherwise T.where can't be
         # tensorized) and to fit in the SRAM.
         kh, kw = int(sch.get(d_i).extent), int(sch.get(d_j).extent)
-        data_shape = sch.get(data_cache_rv).reads[0].buffer.shape
+        # The shape of the (padded) input that the convolution reads: the
+        # cache can be the padding itself, reading the unpadded input.
+        data_shape = sch.get(data_cache_rv).writes[0].buffer.shape
         in_h, in_w = int(data_shape[2]), int(data_shape[3])
         stride_h = (in_h - kh) // (i_ext - 1) if i_ext > 1 else 1
         stride_w = (in_w - kw) // (j_ext - 1) if j_ext > 1 else 1
@@ -520,7 +535,14 @@ class Conv2DPrime(VTAScheduleRule):
             oc_block, h_block, w_block = choose_conv2d_tiles(
                 env, c_o_ext, i_ext, j_ext, kh, kw, stride_h, stride_w,
                 len(remaining_block_rvs), v_threads)
-        ic_block = 16 // env.BLOCK_IN
+        # As many input channel blocks per step of the reduction as fit in
+        # the SRAM left by the tiles: fewer and longer loads (the weights of a
+        # tile are contiguous along the input channels), e.g. a 1x1
+        # convolution with 80 input blocks loads its weights in 5 steps of 16
+        # matrices per output block instead of 80 steps of 1.
+        ic_block = choose_ic_block(
+            env, int(sch.get(k_o).extent), oc_block * v_threads, h_block, w_block,
+            kh, kw, stride_h, stride_w, v_threads)
         b_out, b_inn = sch.split(b_o, (None, b_block))
         oc_out, oc_inn = sch.split(c_o, (None, oc_block))
         y_out, y_inn = sch.split(i, (None, h_block))
@@ -558,7 +580,9 @@ class Conv2DPrime(VTAScheduleRule):
         # ic_out itself.
         data_loops = sch.get_loops(data_cache_rv)
         ic_out_pos = [sch.get(l).same_as(sch.get(ic_out)) for l in data_loops].index(True)
-        sch.annotate(data_loops[ic_out_pos + 1], env.dma_copy, 0)
+        # With more input channel blocks the copy (blocks, H, W) is not 2D:
+        # one DMA per block.
+        sch.annotate(data_loops[ic_out_pos + (2 if ic_block > 1 else 1)], env.dma_copy, 0)
         sch.compute_at(kernel_cache_rv, ic_out, preserve_unit_loops=True)
         sch.annotate(sch.get_loops(kernel_cache_rv)[-5], env.dma_copy, 0)
 
@@ -657,6 +681,140 @@ def _is_elementwise_or_broadcast(block: tir.Block) -> bool:
         if -1 in used or used != sorted(used):
             return False
     return True
+
+def _vector_width(n: int) -> int:
+    """The widest vector (up to 16) that divides n exactly, 1 if none does:
+    a split with a predicate would prevent the vectorization."""
+    return next((v for v in (16, 8, 4) if n % v == 0), 1)
+
+class CPUDepthwise(dl.ScheduleRule):
+    """A simple schedule for the depthwise convolutions, which VTA does not
+    run (MobileNetV2, ShuffleNet), in NCHW or in the packed layout. The padding
+    copy is inlined in the convolution and the requantization in the last
+    block; the channels (or the rows of the channel blocks) are run in parallel
+    and each output row of the convolution is computed right before it is
+    requantized, with the reduction loops outside the vectorized loop (along
+    the row or the channels of a block). Must come after Conv2DPrime and before CPUInjective."""
+
+    def apply(
+        self,
+        func: tir.PrimFunc,
+        target: tvm.target.Target,
+        tunable: bool,
+    ) -> Union[None, tir.Schedule, List[tir.Schedule]]:
+        if not (isinstance(func.body, tir.BlockRealize) and func.body.block.name_hint == "root"):
+            return None
+        sch = tir.Schedule(func)
+        blocks = dl.analysis.normalize_prim_func(sch)
+        if not blocks:
+            return None
+        reductions = [i for i, b in enumerate(blocks) if b.is_reduction()]
+        if len(reductions) != 1:
+            return None
+        k = reductions[0]
+        conv = blocks[k].block_rv
+        block = sch.get(conv)
+        # After normalize_prim_func, which drops the loops of extent 1 (the
+        # batch, the input channel):
+        #   NCHW (topi's grouped convolution with one input channel per
+        #   group): spatial f, y, x and reduction ry, rx;
+        #   NCHW1n16c (vtar.relax.pipeline, packed by GraphPack): spatial
+        #   f (blocks), y, x, f (in the block) and reduction ry, rx.
+        if not block.name_hint.startswith(("group_conv2d_nchw", "depthwise_conv2d_nchw")):
+            return None
+        packed = blocks[k].dom_kind() == "SSSSRR"
+        if not packed and blocks[k].dom_kind() != "SSSRR":
+            return None
+        epilogue = blocks[k + 1:]
+        if not epilogue or not all(b.is_injective() and _is_elementwise_or_broadcast(sch.get(b.block_rv)) for b in epilogue):
+            return None
+        try:
+            for b in blocks[:k]:
+                sch.compute_inline(b.block_rv)
+            for b in epilogue[:-1]:
+                sch.compute_inline(b.block_rv)
+        except tvm.tir.ScheduleError:
+            return None
+        last = epilogue[-1].block_rv
+        loops = sch.get_loops(last)
+        if len(loops) != (4 if packed else 3):
+            return None
+        if packed:
+            # Each row of a block of channels in parallel, the 16 channels
+            # innermost (contiguous in the input, the weights and the output).
+            c, y, x, f = loops
+            row = sch.fuse(c, y)
+            sch.parallel(row)
+            sch.compute_at(conv, row)
+            xx, ff, ry, rx = sch.get_loops(conv)[-4:]
+            sch.reorder(ry, rx, xx, ff)
+            init = sch.decompose_reduction(conv, ry)
+            # The update is left to LLVM (see below), its innermost loop is
+            # the 16 channels.
+            for loop in (sch.get_loops(init)[-1], f):
+                sch.vectorize(loop)
+            return sch
+        c, y, x = loops
+        sch.parallel(c)
+        sch.compute_at(conv, y)
+        # The loops of the convolution in the row: x, ry, rx.
+        xx, ry, rx = sch.get_loops(conv)[-3:]
+        sch.reorder(ry, rx, xx)
+        init = sch.decompose_reduction(conv, ry)
+        # The update can't be vectorized by the schedule (its block has
+        # reduction variables): its loop along the row is left innermost, for
+        # LLVM to vectorize.
+        v = _vector_width(int(sch.get(xx).extent))
+        if v > 1:
+            for loop in (sch.get_loops(init)[-1], x):
+                _, inner = sch.split(loop, [None, v])
+                sch.vectorize(inner)
+        return sch
+
+class CPUParallel(dl.ScheduleRule):
+    """The injective functions that CPUInjective leaves (layout transforms,
+    concatenations, channel shuffles, slices, pads: gathers and conditional
+    loads, slower vectorized): the blocks are inlined in the outputs (when
+    they can be), whose outer loops are fused until there are enough
+    iterations for the cores and run in parallel. Must come after
+    CPUInjective."""
+
+    CHUNKS = 8
+
+    def apply(
+        self,
+        func: tir.PrimFunc,
+        target: tvm.target.Target,
+        tunable: bool,
+    ) -> Union[None, tir.Schedule, List[tir.Schedule]]:
+        if not (isinstance(func.body, tir.BlockRealize) and func.body.block.name_hint == "root"):
+            return None
+        sch = tir.Schedule(func)
+        blocks = dl.analysis.normalize_prim_func(sch)
+        if not blocks or not all(b.is_injective() for b in blocks):
+            return None
+        # Every block that is not an output is inlined if it can be (e.g. not
+        # the two outputs of a split), the others are run in parallel.
+        root = dl.analysis.get_root_block(sch)
+        outputs = sch.get_output_blocks(root)
+        for b in reversed(blocks):
+            if not any(sch.get(b.block_rv).same_as(sch.get(o)) for o in outputs):
+                try:
+                    sch.compute_inline(b.block_rv)
+                except tvm.tir.ScheduleError:
+                    pass
+        for block_rv in sch.get_child_blocks(root):
+            loops = sch.get_loops(block_rv)
+            if not loops or not all(isinstance(sch.get(l).extent, tir.IntImm) for l in loops):
+                return None
+            # The outer loops whose iterations are at least CHUNKS (e.g. the
+            # batch, of extent 1, is fused with the channels).
+            n, extent = 1, int(sch.get(loops[0]).extent)
+            while n < len(loops) and extent < self.CHUNKS:
+                extent *= int(sch.get(loops[n]).extent)
+                n += 1
+            sch.parallel(sch.fuse(*loops[:n]) if n > 1 else loops[0])
+        return sch
 
 class CPUInjective(dl.ScheduleRule):
     """A simple schedule for the element-wise functions left to the CPU (e.g.

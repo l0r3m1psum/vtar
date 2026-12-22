@@ -33,6 +33,17 @@ def _is_vta_conv2d(call: relax.Call) -> bool:
 		and int(call.attrs["groups"]) == 1 and str(call.attrs["data_layout"]) == "NCHW"
 	)
 
+def _is_depthwise_conv2d(call: relax.Call) -> bool:
+	"""The integer depthwise convolutions (one input channel per output
+	channel) that the CPU computes, see _pack_depthwise."""
+	return (
+		isinstance(call, relax.Call) and getattr(call.op, "name", "") == "relax.nn.conv2d"
+		and call.attrs["out_dtype"] == "int32"
+		and call.args[0].struct_info.dtype == "int8" and isinstance(call.args[1], relax.Constant)
+		and str(call.attrs["data_layout"]) == "NCHW" and str(call.attrs["kernel_layout"]) == "OIHW"
+		and call.args[1].data.shape[1] == 1 and int(call.attrs["groups"]) == call.args[1].data.shape[0]
+	)
+
 def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 	"""Pads the input and output channels of the VTA convolutions to a
 	multiple of cfactor (with zero weights), carries the padding of the output
@@ -91,6 +102,26 @@ def _pad_conv_channels(func: relax.Function, cfactor: int) -> relax.Function:
 				args[1] = relax.const(w)
 				call = relax.Call(value.op, args, value.attrs, value.sinfo_args)
 				return call, (out_channels if out_pad else None)
+		if _is_depthwise_conv2d(value):
+			# Padded like the VTA convolutions (zero weights), so that it can
+			# be computed in the packed layout (_pack_depthwise), e.g.
+			# ShuffleNet's 58, 116 and 232 channels.
+			w = value.args[1].data.numpy()
+			channels = w.shape[0]
+			pad = (-channels) % cfactor
+			if pad:
+				if args[0] not in orig_channels:
+					args[0] = bb.emit(relax.op.nn.pad(args[0], [0, 0, 0, pad, 0, 0, 0, 0]))
+				attrs = value.attrs
+				call = relax.op.nn.conv2d(args[0], relax.const(numpy.pad(w, [(0, pad), (0, 0), (0, 0), (0, 0)])),
+					attrs.strides, attrs.padding, attrs.dilation, channels + pad,
+					attrs.data_layout, attrs.kernel_layout, attrs.out_layout, attrs.out_dtype)
+				return call, channels
+		if (getattr(value.op, "name", "") == "relax.nn.pad" and args[0] in orig_channels
+			and [int(p) for p in value.attrs.pad_width][:4] == [0, 0, 0, 0]):
+			# A spatial padding (e.g. of a depthwise convolution) keeps the
+			# padded channels.
+			return relax.Call(value.op, args, value.attrs, value.sinfo_args), orig_channels[args[0]]
 		padded = {orig_channels[a] for a in args if isinstance(a, relax.Var) and a in orig_channels}
 		if getattr(value.op, "name", "") in _PACKED_ELEMWISE_OPS and len(padded) == 1:
 			channels = padded.pop()
@@ -164,6 +195,92 @@ def _pad_in_packed_layout(mod: tvm.IRModule) -> tvm.IRModule:
 		if isinstance(func, relax.Function):
 			mod.update_func(g_var, relax.dpl.rewrite_call(pack, rewriter, func))
 	return mod
+
+def _pack_depthwise(func: relax.Function, cfactor: int) -> relax.Function:
+	"""ConvertLayout leaves the depthwise convolutions in NCHW (their OIHW
+	weights have one input channel, they can't be OIHW16o16i), between an
+	unpack and a pack of the VTA layout (MobileNetV2):
+	    pack(ew(... ew(conv2d(pad?(unpack(x)), w)))) (ew element-wise)
+	is rewritten in the packed layout, with the weights in OIHW16o (the 16
+	channels of a block contiguous):
+	    ew(... ew(conv2d(pad?(x), w', data_layout=NCHW1n16c)))
+	The channels must be a multiple of the block (ShuffleNet's are not, the
+	unpack and pack stay)."""
+	bindings, uses = {}, {}
+	for block in func.body.blocks:
+		for binding in block.bindings:
+			if isinstance(binding, relax.VarBinding):
+				bindings[binding.var] = binding.value
+			for v in relax.analysis.free_vars(binding.value) if isinstance(binding.value, relax.Expr) else []:
+				uses[v] = uses.get(v, 0) + 1
+	for v in relax.analysis.free_vars(func.body.body):
+		uses[v] = uses.get(v, 0) + 1
+
+	def op_name(expr):
+		value = bindings.get(expr) if isinstance(expr, relax.Var) else None
+		return getattr(value.op, "name", "") if isinstance(value, relax.Call) else ""
+
+	def rewriter(pack, _match):
+		out_shape = _get_shape(pack)
+		if len(out_shape) != 6 or len(_get_shape(pack.args[0])) != 4 or out_shape[5] != cfactor:
+			return pack
+		channels = out_shape[1] * cfactor
+		# The element-wise operators, from the last one back to the convolution.
+		ews, v = [], pack.args[0]
+		while op_name(v) in _PACKED_ELEMWISE_OPS and uses.get(v) == 1:
+			call = bindings[v]
+			chain = [a for a in call.args if isinstance(a, relax.Var)]
+			if len(chain) != 1:
+				return pack
+			ews.append(call)
+			v = chain[0]
+		if op_name(v) != "relax.nn.conv2d" or uses.get(v) != 1:
+			return pack
+		conv = bindings[v]
+		w = conv.args[1]
+		if (not isinstance(w, relax.Constant) or str(conv.attrs["data_layout"]) != "NCHW"
+			or str(conv.attrs["kernel_layout"]) != "OIHW" or int(conv.attrs["groups"]) != channels
+			or w.data.shape[:2] != (channels, 1)):
+			return pack
+		x, pad = conv.args[0], None
+		if op_name(x) == "relax.nn.pad" and uses.get(x) == 1:
+			pad = bindings[x]
+			if [int(p) for p in pad.attrs.pad_width][:4] != [0, 0, 0, 0]:
+				return pack
+			x = pad.args[0]
+		if op_name(x) != "relax.layout_transform" or len(_get_shape(bindings[x].args[0])) != 6:
+			return pack
+		x = bindings[x].args[0]
+		if _get_shape(x)[1] * cfactor != channels:
+			return pack
+
+		def pack_const(c):
+			if not isinstance(c, relax.Constant) or c.data.numpy().size == 1:
+				return c # e.g. the PrimValue bounds of relax.clip
+			v = c.data.numpy()
+			if v.shape != (1, channels, 1, 1):
+				return None
+			return relax.const(v.reshape(1, channels // cfactor, 1, 1, 1, cfactor))
+
+		if pad is not None:
+			x = relax.op.nn.pad(x, [int(p) for p in pad.attrs.pad_width] + [0, 0, 0, 0],
+				pad.attrs.pad_mode, pad.attrs.pad_value)
+		wv = w.data.numpy()
+		wv = wv.reshape(channels // cfactor, cfactor, 1, *wv.shape[2:]).transpose(0, 2, 3, 4, 1)
+		attrs = conv.attrs
+		res = relax.op.nn.conv2d(x, relax.const(numpy.ascontiguousarray(wv)),
+			attrs.strides, attrs.padding, attrs.dilation, attrs.groups,
+			data_layout="NCHW1n%dc" % cfactor, kernel_layout="OIHW%do" % cfactor,
+			out_layout="NCHW1n%dc" % cfactor, out_dtype=attrs.out_dtype)
+		for call in reversed(ews):
+			args = [res if isinstance(a, relax.Var) else pack_const(a) for a in call.args]
+			if any(a is None for a in args):
+				return pack
+			res = relax.Call(call.op, args, call.attrs, call.sinfo_args)
+		return res
+
+	pattern = relax.dpl.is_op("relax.layout_transform")(relax.dpl.wildcard())
+	return relax.dpl.rewrite_call(pattern, rewriter, func)
 
 _INDEX_BINOPS = {
 	tir.Add: numpy.add,
@@ -373,6 +490,10 @@ class GraphPack:
 			"relax.nn.conv2d": ["NCHW1n%dc" % c, "OIHW%do%di" % (c, c)],
 		})(mod)
 		mod = _pad_in_packed_layout(mod)
+		for g_var, func in mod.functions_items():
+			if isinstance(func, relax.Function):
+				mod.update_func(g_var, _pack_depthwise(func, c))
+		mod = relax.transform.DeadCodeElimination()(mod)
 		return _fold_constants_numpy(mod)
 
 ################################################################################
@@ -1726,6 +1847,30 @@ class ReQuantizeMutator(relax.PyExprMutator):
 					kwargs["padding"] = (0, 0, 0, 0)
 				x_zp_zero = True
 
+			# The output zero point is added before the shift, in the bias: one
+			# ALU operation less per output (of the 5 left, which take most of
+			# the time of the 1x1 convolutions with few input channels). It is
+			# exact, since floor shifts commute with the multiples of 2**s:
+			#   (r >> s) + zp == (r + (zp << s)) >> s
+			#   (r << t) + zp == (r + (zp >> t)) << t   if 2**t divides zp
+			# as long as the sum does not overflow int32, which is checked with
+			# |r| <= 256*sum|w| (the input minus its zero point is in
+			# [-255, 255]) plus the bias and the rounding term.
+			fold_y_zp = False
+			zp = y_zp.data.numpy().astype(numpy.int64).reshape(-1)
+			if w_zp_zero and b.size != 0 and (zp != 0).any():
+				s = -numpy.asarray(n, numpy.int64).reshape(-1)
+				zp = numpy.broadcast_to(zp, b.shape)
+				s = numpy.broadcast_to(s, b.shape)
+				right, left = numpy.maximum(s, 0), numpy.maximum(-s, 0)
+				adj = numpy.where(s >= 0, zp << right, zp >> left)
+				exact = (s >= 0) | (zp % (1 << left) == 0)
+				bound = (256 * numpy.abs(w.astype(numpy.int64)).sum(axis=(1, 2, 3))
+					+ numpy.abs(b.astype(numpy.int64) + adj) + (1 << right))
+				if exact.all() and (bound < 2**31).all():
+					b = (b.astype(numpy.int64) + adj).astype(numpy.int32)
+					fold_y_zp = True
+
 			w = relax.const(w)
 			b = relax.const(b)
 			x_ones = relax.op.ones_like(x)
@@ -1756,7 +1901,7 @@ class ReQuantizeMutator(relax.PyExprMutator):
 						res = relax.op.right_shift(res, relax.const(-n_val - first, "int32"))
 				elif n_val > 0:
 					res = relax.op.left_shift(res, relax.const(n_val, "int32"))
-				if (y_zp.data.numpy() != 0).any():
+				if not fold_y_zp and (y_zp.data.numpy() != 0).any():
 					res += const_astype(y_zp, "int32")
 				return finish(res)
 			shift_dir = -n.reshape(1, -1, 1, 1)
@@ -1776,7 +1921,7 @@ class ReQuantizeMutator(relax.PyExprMutator):
 			res = vtar_relax.op.bidi_shift(res, relax.const(first))
 			if (shift_dir > first).any():
 				res = vtar_relax.op.bidi_shift(res, relax.const((shift_dir - first).astype(shift_dir.dtype)))
-			if (y_zp.data.numpy() != 0).any():
+			if not fold_y_zp and (y_zp.data.numpy() != 0).any():
 				# The conditional reshape is needed because the dlight schedule is
 				# fragile (also the transform that binds scalars does not recognize
 				# tensors of shape (1, 1, 1, 1) as equivalent to scalars)

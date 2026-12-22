@@ -72,7 +72,9 @@ def get_actual_pipeline(v_threads: int = 1):
         tvm.dlight.ApplyDefaultSchedule(
             dlight.Conv2DPrime(v_threads),
             # The functions left to the CPU.
+            dlight.CPUDepthwise(),
             dlight.CPUInjective(),
+            dlight.CPUParallel(),
         ),
         transform.FixSelectCondition,
         get_vtar_tir_transform(),
